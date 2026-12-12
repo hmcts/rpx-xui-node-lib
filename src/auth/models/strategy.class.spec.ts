@@ -1,4 +1,5 @@
-import { Router } from 'express'
+import { Request, Response, Router } from 'express'
+import passport from 'passport'
 import { XuiLogger } from '../../common'
 import { Strategy } from './strategy.class'
 
@@ -16,6 +17,50 @@ const getMockLogger = (): XuiLogger => {
         error: jest.fn(),
     }
 }
+
+test('loginHandler stops OAuth authentication when session state persistence fails', async () => {
+    const logger = getMockLogger()
+    const strategy = new TestStrategy(logger)
+    Object.assign(strategy, { options: { sessionKey: 'auth' } })
+    const saveError = new Error('session storage failed with private backend details')
+    const session = {
+        auth: {},
+        save: jest.fn((callback: (error?: Error) => void) => callback(saveError)),
+    }
+    const request = { session, query: {} } as unknown as Request
+    const authenticate = jest.spyOn(passport, 'authenticate').mockReturnValue(jest.fn())
+    const next = jest.fn()
+
+    try {
+        await strategy.loginHandler(request, {} as Response, next)
+
+        expect(authenticate).not.toHaveBeenCalled()
+        expect(next).toHaveBeenCalledWith(saveError)
+        expect(JSON.stringify((logger.error as jest.Mock).mock.calls)).not.toContain(saveError.message)
+    } finally {
+        authenticate.mockRestore()
+    }
+})
+
+test('loginHandler proceeds without saving state when no session key is configured', async () => {
+    const logger = getMockLogger()
+    const strategy = new TestStrategy(logger)
+    Object.assign(strategy, { options: { sessionKey: undefined } })
+    const save = jest.fn()
+    const request = { session: { save }, query: {} } as unknown as Request
+    const authenticate = jest.spyOn(passport, 'authenticate').mockReturnValue(jest.fn())
+    const next = jest.fn()
+
+    try {
+        await strategy.loginHandler(request, {} as Response, next)
+
+        expect(save).not.toHaveBeenCalled()
+        expect(authenticate).toHaveBeenCalledTimes(1)
+        expect(next).not.toHaveBeenCalled()
+    } finally {
+        authenticate.mockRestore()
+    }
+})
 
 test('initialiseStrategy should not log authentication secrets', async () => {
     const logger = getMockLogger()
