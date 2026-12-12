@@ -91,6 +91,8 @@ export abstract class Strategy extends events.EventEmitter {
         return value
     }
 
+    protected getSafeErrorName = (error: unknown): string => error instanceof Error ? error.name : 'Unknown error'
+
     /* istanbul ignore next */
     public initialiseStrategy = async (options: any): Promise<void> => {
         this.options = options
@@ -103,12 +105,16 @@ export abstract class Strategy extends events.EventEmitter {
             state = generators.state()
             this.logger.log(`state not found, generating new state ${state}`)
         }
-        const p = new Promise<boolean>((resolve) => {
+        const p = new Promise<boolean>((resolve, reject) => {
             if (reqSession && this.options?.sessionKey) {
                 // add the state to the current session object, this will then contain both nonce and state
                 reqSession[this.options?.sessionKey] = { ...reqSession[this.options.sessionKey], state }
                 this.logger.log(`saving state ${state} in session`)
-                reqSession.save(() => {
+                reqSession.save((error) => {
+                    if (error) {
+                        reject(error)
+                        return
+                    }
                     this.logger.log(`state ${state} saved in session`)
                     resolve(true)
                 })
@@ -174,7 +180,7 @@ export abstract class Strategy extends events.EventEmitter {
             )(req, res, next)
             /* istanbul ignore next */
         } catch (error) {
-            this.logger.error('Exception in passport.authenticate', error, this.strategyName)
+            this.logger.error('Exception in passport.authenticate', this.getSafeErrorName(error), this.strategyName)
             next(error)
         }
     }
