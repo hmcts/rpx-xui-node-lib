@@ -244,11 +244,15 @@ export class OpenID extends AuthStrategy {
         const state = generators.state()
         const reqsession = req.session as MySessionData
 
-        const promise = new Promise((resolve) => {
+        const promise = new Promise<boolean>((resolve, reject) => {
             if (req.session && this.options?.sessionKey) {
                 reqsession[this.options?.sessionKey] = { state }
                 this.logger.log('saving state in session')
-                req.session.save(() => {
+                req.session.save((error) => {
+                    if (error) {
+                        reject(error)
+                        return
+                    }
                     this.logger.log('state saved in session')
                     resolve(true)
                 })
@@ -295,8 +299,8 @@ export class OpenID extends AuthStrategy {
                 },
             )(req, res, next)
         } catch (error) {
-            this.logger.error('this should not throw an error')
-            throw new Error(`this should not throw an ${error}`)
+            this.logger.error('OIDC login handler failed', this.getSafeErrorName(error))
+            throw new Error('OIDC login handler failed')
         }
     }
 }

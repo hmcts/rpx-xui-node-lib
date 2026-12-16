@@ -113,6 +113,31 @@ test('OIDC loginHandler with session', async () => {
     expect(spy).toHaveBeenCalled()
 })
 
+test('OIDC loginHandler stops authentication and hides session persistence errors', async () => {
+    const logger = createMock<XuiLogger>()
+    const openId = new OpenID(Router({ mergeParams: true }), logger)
+    Object.assign(openId, { options: { sessionKey: 'auth' } })
+    const saveError = new Error('session storage failed with private backend details')
+    const request = {
+        ...mockRequestRequired,
+        session: {
+            save: (callback: (error?: Error) => void): void => callback(saveError),
+        },
+    } as unknown as Request
+    const authenticate = jest.spyOn(passport, 'authenticate').mockReturnValue(jest.fn())
+    const next = jest.fn()
+
+    try {
+        await expect(openId.loginHandler(request, {} as Response, next)).rejects.toThrow('OIDC login handler failed')
+
+        expect(authenticate).not.toHaveBeenCalled()
+        expect(next).not.toHaveBeenCalled()
+        expect(JSON.stringify((logger.error as jest.Mock).mock.calls)).not.toContain(saveError.message)
+    } finally {
+        authenticate.mockRestore()
+    }
+})
+
 test('OIDC loginHandler passes single-string login_hint with generated state', async () => {
     const mockRouter = createMock<Router>()
     const logger = {
