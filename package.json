@@ -44,7 +44,7 @@
     "dist/**/*"
   ],
   "peerDependencies": {
-    "helmet": "^7.0.0"
+    "helmet": "^7.0.0 || ^8.1.0"
   },
   "devDependencies": {
     "@commitlint/cli": "^17.8.1",
