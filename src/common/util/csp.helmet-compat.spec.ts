@@ -2,6 +2,20 @@ import express from 'express';
 import { csp } from './csp';
 
 describe('CSP middleware Helmet peer compatibility', () => {
+  const originalReportOnly = process.env.CSP_REPORT_ONLY;
+
+  beforeAll(() => {
+    process.env.CSP_REPORT_ONLY = 'false';
+  });
+
+  afterAll(() => {
+    if (originalReportOnly === undefined) {
+      delete process.env.CSP_REPORT_ONLY;
+    } else {
+      process.env.CSP_REPORT_ONLY = originalReportOnly;
+    }
+  });
+
   it('emits a nonce-backed policy through a real HTTP response', async () => {
     const app = express();
     app.use(csp());
