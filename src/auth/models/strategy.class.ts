@@ -14,6 +14,7 @@ import { jwtDecode } from 'jwt-decode'
 export abstract class Strategy extends events.EventEmitter {
     protected static readonly REDACTED_LOG_VALUE = '[REDACTED]'
     private static readonly SENSITIVE_LOG_KEY_PATTERN = /(clientSecret|client_secret|password|token|authorization)/i
+    private static readonly NON_SENSITIVE_LOG_KEY_PATTERN = /^token_endpoint_auth_method$/i
 
     public readonly strategyName: string
 
@@ -85,7 +86,11 @@ export abstract class Strategy extends events.EventEmitter {
     }
 
     protected redactingLogReplacer = (key: string, value: any): any => {
-        if (key && Strategy.SENSITIVE_LOG_KEY_PATTERN.test(key)) {
+        if (
+            key &&
+            !Strategy.NON_SENSITIVE_LOG_KEY_PATTERN.test(key) &&
+            Strategy.SENSITIVE_LOG_KEY_PATTERN.test(key)
+        ) {
             return Strategy.REDACTED_LOG_VALUE
         }
         return value
