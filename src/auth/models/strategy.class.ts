@@ -10,6 +10,8 @@ import { generators } from 'openid-client'
 import csrf from '@dr.pogodin/csurf'
 import { MySessionData } from './sessionData.interface'
 import { jwtDecode } from 'jwt-decode'
+import { enforceAuthenticatedSessionExpiry } from '../../session/models/sessionStore.class'
+import type { SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
 
 export abstract class Strategy extends events.EventEmitter {
     protected static readonly REDACTED_LOG_VALUE = '[REDACTED]'
@@ -576,7 +578,7 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public initializeKeepAlive = (): void => {
-        this.router.use(this.keepAliveHandler)
+        this.router.use(this.keepAliveHandler, enforceAuthenticatedSessionExpiry)
     }
 
     /* istanbul ignore next */
@@ -639,7 +641,17 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public serializeUser = (): void => {
-        passport.serializeUser((user, done) => {
+        passport.serializeUser((req: SessionExpiryRequest, user, done) => {
+            const getExpiry = req?.getAuthenticatedSessionExpiry
+            if (getExpiry) {
+                // Passport has regenerated the session and will save it after serialization.
+                const signedInAt = Date.now()
+                const expiresAt = getExpiry(signedInAt)
+                if (!Number.isFinite(expiresAt) || expiresAt <= signedInAt) {
+                    return done(new Error('Invalid authenticated session expiry'))
+                }
+                req.session.authenticatedSessionExpiresAt = expiresAt
+            }
             this.logger.log(`${this.strategyName} serializeUser`)
             this.emitIfListenersExist(AUTH.EVENT.SERIALIZE_USER, user, done)
         })

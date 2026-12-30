@@ -4,7 +4,24 @@ import { RedisStore } from 'connect-redis'
 import { createClient, RedisClientType } from 'redis'
 import { SessionStore } from './sessionStore.class'
 import { Router } from 'express'
+import type { SessionData } from 'express-session'
 import { getLogger, XuiLogger } from '../../common'
+
+const DEFAULT_TTL_SECONDS = 86400
+
+function capSessionTtl(session: SessionData, configuredTtl: number): number {
+    const now = Date.now()
+    const slidingTtl = session.cookie?.expires
+        ? Math.ceil((new Date(session.cookie.expires).getTime() - now) / 1000)
+        : configuredTtl
+    const expiresAt = session.authenticatedSessionExpiresAt
+    if (expiresAt === undefined) {
+        return slidingTtl
+    }
+
+    // Redis uses whole seconds. The request middleware checks the exact deadline.
+    return Math.min(slidingTtl, Math.ceil((expiresAt - now) / 1000))
+}
 
 export class RedisSessionStore extends SessionStore {
     protected redisClient!: RedisClientType
@@ -30,7 +47,9 @@ export class RedisSessionStore extends SessionStore {
         return new RedisStore({
             client: this.redisClient,
             prefix: options.redisStoreOptions.redisKeyPrefix,
-            ttl,
+            ttl: options.getAuthenticatedSessionExpiry
+                ? (session) => capSessionTtl(session, ttl ?? DEFAULT_TTL_SECONDS)
+                : ttl,
         })
     }
 

@@ -17,7 +17,7 @@ describe('getStore()', () => {
         const MOCK_REDIS_KEY_PREFIX = 'mockRedisKeyPrefix'
         const MOCK_REDIS_TTL = 123
 
-        const redisSessionMetadata = createMock<RedisSessionMetadata>()
+        const redisSessionMetadata = createMock<RedisSessionMetadata>({ getAuthenticatedSessionExpiry: undefined })
 
         redisSessionMetadata.redisStoreOptions.redisCloudUrl = MOCK_REDIS_CLOUD_URL
         redisSessionMetadata.redisStoreOptions.redisKeyPrefix = MOCK_REDIS_KEY_PREFIX
@@ -175,7 +175,7 @@ describe('getStore()', () => {
     })
 
     it('should leave ttl undefined when redisTtl is not configured.', () => {
-        const redisSessionMetadata = createMock<RedisSessionMetadata>()
+        const redisSessionMetadata = createMock<RedisSessionMetadata>({ getAuthenticatedSessionExpiry: undefined })
 
         redisSessionMetadata.redisStoreOptions = {
             redisCloudUrl: 'redis://i.am.a.redis.cloud.url',
@@ -196,7 +196,7 @@ describe('getStore()', () => {
     })
 
     it('should leave ttl undefined when redisTtl is invalid.', () => {
-        const redisSessionMetadata = createMock<RedisSessionMetadata>()
+        const redisSessionMetadata = createMock<RedisSessionMetadata>({ getAuthenticatedSessionExpiry: undefined })
 
         redisSessionMetadata.redisStoreOptions = {
             redisCloudUrl: 'redis://i.am.a.redis.cloud.url',
@@ -214,6 +214,44 @@ describe('getStore()', () => {
         const store = redisSessionStore.getStore(redisSessionMetadata)
 
         expect(store.ttl).toEqual(86400)
+    })
+
+    it('caps Redis writes and touches at the deadline without expiring the session early', async () => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const expiresAt = 4001
+        const redisClient = createMock<RedisClientType>({
+            connect: jest.fn().mockResolvedValue(undefined),
+            set: jest.fn().mockResolvedValue('OK'),
+            expire: jest.fn().mockResolvedValue(1),
+            del: jest.fn().mockResolvedValue(1),
+        })
+        jest.spyOn(redis, 'createClient').mockReturnValue(redisClient as unknown as ReturnType<typeof redis.createClient>)
+        const store = new RedisSessionStore().getStore({
+            cookie: { httpOnly: true, secure: false },
+            name: 'test-session',
+            resave: false,
+            saveUninitialized: false,
+            secret: 'test-only',
+            getAuthenticatedSessionExpiry: () => expiresAt,
+            redisStoreOptions: { redisKeyPrefix: 'test:', redisCloudUrl: 'redis://localhost:6379', redisTtl: 3600 },
+        })
+        const sessionData = { cookie: new session.Cookie(), authenticatedSessionExpiresAt: expiresAt }
+
+        await store.set('anonymous', { cookie: new session.Cookie() })
+        expect(redisClient.set).toHaveBeenLastCalledWith('test:anonymous', expect.any(String), { expiration: { type: 'EX', value: 3600 } })
+        await store.set('active', sessionData)
+        expect(redisClient.set).toHaveBeenLastCalledWith('test:active', expect.any(String), { expiration: { type: 'EX', value: 4 } })
+
+        now.mockReturnValue(expiresAt - 1)
+        await store.touch('active', sessionData)
+        expect(redisClient.expire).toHaveBeenLastCalledWith('test:active', 1)
+
+        now.mockReturnValue(expiresAt)
+        await store.touch('active', sessionData)
+        await store.set('active', sessionData)
+        expect(redisClient.expire).toHaveBeenLastCalledWith('test:active', 0)
+        expect(redisClient.del).toHaveBeenCalledWith(['test:active'])
+        expect(redisClient.set).toHaveBeenCalledTimes(2)
     })
 
     it('should log and emit redis client errors when connect rejects.', async () => {
