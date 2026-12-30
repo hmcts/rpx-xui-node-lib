@@ -1,0 +1,1 @@
+{"value":"axios","children":{"ID":1254618,"Issue":"Axios: allowAbsoluteUrls bypass can redirect requests from a slash-only baseURL","URL":"https://github.com/advisories/GHSA-26pv-57r2-4g6r","Severity":"moderate","Vulnerable Versions":">=1.0.0 <1.22.0","Tree Versions":["1.21.1"],"Dependents":["@hmcts/rpx-xui-node-lib@workspace:."]}}
