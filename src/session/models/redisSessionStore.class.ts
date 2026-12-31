@@ -15,6 +15,10 @@ function completeRedisOperation<T>(operation: Promise<T>, callback?: RedisCallba
     return callback ? operation.then(data => callback(null, data), error => callback(error)) : operation
 }
 
+function parseSession(record: string | null): SessionData | null {
+    return record ? JSON.parse(record) as SessionData : null
+}
+
 class ExpiringRedisStore extends RedisStore {
     private readonly companionPrefix: string
 
@@ -35,13 +39,23 @@ class ExpiringRedisStore extends RedisStore {
     }
 
     public override get(sid: string, callback?: RedisCallback<SessionData | null>): Promise<SessionData | null | void> {
-        const operation = this.connection.mGet(this.keys(sid)).then(records => {
-            const [active, logout, pending, anonymous] = records.map(record => record ? JSON.parse(record) as SessionData : null)
+        const [sessionKey, logoutKey, pendingKey, anonymousKey] = this.keys(sid)
+        const operation = this.connection.mGet([sessionKey, pendingKey]).then(async ([activeRecord, pendingRecord]) => {
+            const active = parseSession(activeRecord)
             if (active) {
-                return { ...pending, ...active }
+                return { ...parseSession(pendingRecord), ...active }
             }
+            // Read the companions together so a concurrent sign-in change is reflected in this snapshot.
+            const companions = await this.connection.mGet([logoutKey, pendingKey, anonymousKey])
+            const [logout, pending, anonymous] = companions.map(parseSession)
             const stored = anonymous ?? logout ?? pending
-            return stored ? Object.defineProperty({ ...pending, ...logout, ...stored }, anonymousAfterExpiry, { value: true }) : null
+            if (!stored) {
+                return null
+            }
+            return Object.defineProperty({ ...pending, ...logout, ...stored }, anonymousAfterExpiry, {
+                value: anonymous ? 'loaded' : 'new',
+                writable: true,
+            })
         })
         return completeRedisOperation(operation, callback)
     }
@@ -49,7 +63,7 @@ class ExpiringRedisStore extends RedisStore {
     public override createSession(req: Request, data: SessionData): Session & SessionData {
         super.createSession(req, data)
         if (data[anonymousAfterExpiry]) {
-            req.session[anonymousAfterExpiry] = true
+            req.session[anonymousAfterExpiry] = data[anonymousAfterExpiry]
         }
         return req.session
     }
@@ -123,11 +137,6 @@ class ExpiringRedisStore extends RedisStore {
             write(sessionKey, data, authenticatedExpiry)
         } else {
             transaction.del(sessionKey)
-            if (session[anonymousAfterExpiry] && !(session as MySessionData).passport?.user && slidingExpiry > now) {
-                delete data.passport
-                delete data.authenticatedSessionExpiresAt
-                write(anonymousKey, data, slidingExpiry)
-            }
         }
 
         const logout = this.logoutRecord(session, now, slidingExpiry)
@@ -143,6 +152,20 @@ class ExpiringRedisStore extends RedisStore {
                 transaction.del(pendingKey)
             }
         }
+        const anonymous = session[anonymousAfterExpiry]
+        if (anonymous && !(session as MySessionData).passport?.user && authenticatedExpiry <= now && slidingExpiry > now) {
+            delete data.passport
+            delete data.authenticatedSessionExpiresAt
+            const results = await transaction.set(anonymousKey, JSON.stringify(data), {
+                condition: anonymous === 'new' ? 'NX' : 'XX',
+                expiration: { type: 'PX', value: Math.ceil(slidingExpiry - now) },
+            }).exec<'typed'>()
+            // Only the request that created or loaded this record may update it on a later save.
+            if (results.pop() === 'OK') {
+                session[anonymousAfterExpiry] = 'loaded'
+            }
+            return
+        }
         await transaction.exec()
     }
 
@@ -151,7 +174,9 @@ class ExpiringRedisStore extends RedisStore {
         const now = Date.now()
         const slidingExpiry = this.slidingExpiry(session, now)
         if (session[anonymousAfterExpiry]) {
-            const operation = this.connection.pExpireAt(anonymousKey, Math.ceil(slidingExpiry))
+            const operation = session[anonymousAfterExpiry] === 'loaded'
+                ? this.connection.pExpireAt(anonymousKey, Math.ceil(slidingExpiry))
+                : Promise.resolve()
             return completeRedisOperation(operation.then(() => undefined), callback)
         }
 

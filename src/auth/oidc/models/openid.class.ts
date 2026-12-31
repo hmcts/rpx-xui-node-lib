@@ -118,10 +118,10 @@ export class OpenID extends AuthStrategy {
             if (canIntrospect) {
                 const now = Math.floor(Date.now() / 1000)
                 const introspection = await client?.introspect(currentAccessToken)
-                if (isAuthenticatedSessionExpired(req)) {
-                    return enforceAuthenticatedSessionExpiry(req, res, next)
-                }
                 tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
+            }
+            if (isAuthenticatedSessionExpired(req)) {
+                return enforceAuthenticatedSessionExpiry(req, res, next)
             }
 
             if (tokenExpiredOrInvalid) {

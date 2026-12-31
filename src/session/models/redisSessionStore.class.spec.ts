@@ -1,9 +1,10 @@
 import { RedisSessionStore } from './redisSessionStore.class'
+import { enforceAuthenticatedSessionExpiry } from './sessionStore.class'
 import { createMock } from '@golevelup/ts-jest';
 import { logoutTokensRefreshed, pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
 import * as redis from 'redis'
 import { RedisClientType } from 'redis'
-import { Router, type Request } from 'express'
+import { Router, type Request, type Response } from 'express'
 import session, { Store } from 'express-session'
 import { RedisStore } from 'connect-redis'
 import { SESSION } from '../session.constants'
@@ -245,6 +246,19 @@ describe('getStore()', () => {
         return { store, redisClient, transaction }
     }
 
+    it('loads an active session and pending sign-in in one read without fetching retained logout tokens', async () => {
+        const { store, redisClient } = expiryStore(4000)
+        const active = { cookie: {}, passport: { user: { tokenset: { accessToken: 'active-token' } } } }
+        const pending = { pendingSignIn: { key: 'openid', expiresAt: 15000 }, openid: { state: 'pending' } }
+        const pendingKey = 'xui:session-companions:test:{test:active}:signin'
+        const records = new Map([['test:active', JSON.stringify(active)], [pendingKey, JSON.stringify(pending)]])
+        redisClient.mGet.mockImplementation(async (keys: string[]) => keys.map(key => records.get(key) ?? null))
+
+        expect(await store.get('active')).toEqual({ ...pending, ...active })
+        expect(redisClient.mGet).toHaveBeenCalledTimes(1)
+        expect(redisClient.mGet).toHaveBeenCalledWith(['test:active', pendingKey])
+    })
+
     it('caps authenticated writes and touches at the deadline and stores logout tokens separately', async () => {
         const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
         const expiresAt = 4001
@@ -282,7 +296,7 @@ describe('getStore()', () => {
         expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, logoutExpiresAt)
 
         now.mockReturnValue(expiresAt)
-        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(logoutData), null])
+        redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([JSON.stringify(logoutData), null, null])
         expect(await store.get('active')).toEqual(JSON.parse(JSON.stringify(logoutData)))
         transaction.set.mockClear()
         await store.set('active', sessionData)
@@ -302,27 +316,65 @@ describe('getStore()', () => {
         const { store, redisClient, transaction } = expiryStore(expiresAt)
         const cookie = new session.Cookie()
         const logout = { cookie, authenticatedSessionExpiresAt: expiresAt, expiredSessionLogoutTokens: { idToken: 'stale-id' } }
-        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(logout), null, null])
-        const request = createMock<Request>({ sessionID: 'expired' })
-        store.createSession(request, await store.get('expired'))
-        const anonymous = Object.assign(request.session, { csrfSecret: 'new-secret' })
+        redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([JSON.stringify(logout), null, null])
+        const anonymous = Object.assign(await store.get('expired'), { csrfSecret: 'new-secret' })
+        transaction.exec.mockResolvedValueOnce([1, 'OK'])
 
         await store.set('expired', anonymous)
 
         const anonymousKey = 'xui:session-companions:test:{test:expired}:anonymous'
         expect(transaction.set).toHaveBeenCalledTimes(1)
-        const [key, data] = transaction.set.mock.calls[0]
+        const [key, data, options] = transaction.set.mock.calls[0]
         expect(key).toBe(anonymousKey)
         expect(JSON.parse(data)).toEqual({ cookie: JSON.parse(JSON.stringify(cookie)), csrfSecret: 'new-secret' })
+        expect(options.condition).toBe('NX')
+
+        await store.set('expired', Object.assign(anonymous, { draft: 'second save' }))
+        expect(transaction.set).toHaveBeenLastCalledWith(anonymousKey, expect.stringContaining('second save'), expect.objectContaining({ condition: 'XX' }))
 
         now.mockReturnValue(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
-        redisClient.mGet.mockResolvedValueOnce([null, null, null, data])
+        redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([null, null, data])
         const restored = await new Promise<session.SessionData | undefined>((resolve, reject) => {
             store.load('expired', (error, loaded) => error ? reject(error) : resolve(loaded))
         })
         expect(restored).toMatchObject({ csrfSecret: 'new-secret' })
+        await store.set('expired', Object.assign(restored!, { draft: 'updated form' }))
+        expect(transaction.set).toHaveBeenLastCalledWith(anonymousKey, expect.stringContaining('updated form'), expect.objectContaining({ condition: 'XX' }))
         await store.touch('expired', restored!)
         expect(redisClient.pExpireAt).toHaveBeenCalledWith(anonymousKey, Date.now() + 3600_000)
+    })
+
+    it('prevents a request crossing the deadline from replacing anonymous form state or its idle expiry', async () => {
+        const expiresAt = 4000
+        const now = jest.spyOn(Date, 'now').mockReturnValue(expiresAt - 1)
+        const { store, redisClient, transaction } = expiryStore(expiresAt)
+        const active = {
+            cookie: new session.Cookie(),
+            authenticatedSessionExpiresAt: expiresAt,
+            passport: { user: { tokenset: { idToken: 'old-id' } } },
+        }
+        redisClient.mGet.mockResolvedValueOnce([JSON.stringify(active), null])
+        const request = Object.assign(createMock<Request>({ sessionID: 'overlap' }), { getAuthenticatedSessionExpiry: () => expiresAt })
+        store.createSession(request, await store.get('overlap'))
+
+        now.mockReturnValue(expiresAt)
+        enforceAuthenticatedSessionExpiry(request, createMock<Response>(), jest.fn())
+        Object.assign(request.session, { csrfSecret: 'late-request-secret' })
+        // Redis rejects NX because another request already saved the public form and its CSRF secret.
+        transaction.exec.mockResolvedValue([0, null])
+        await store.set('overlap', request.session)
+        await store.set('overlap', request.session)
+        await store.touch('overlap', request.session)
+
+        const anonymousKey = 'xui:session-companions:test:{test:overlap}:anonymous'
+        expect(transaction.set).toHaveBeenCalledTimes(2)
+        for (const [key, data, options] of transaction.set.mock.calls) {
+            expect(key).toBe(anonymousKey)
+            expect(JSON.parse(data).csrfSecret).toBe('late-request-secret')
+            expect(options).toEqual({ condition: 'NX', expiration: { type: 'PX', value: 3600_000 } })
+        }
+        expect(transaction.pExpireAt).not.toHaveBeenCalled()
+        expect(redisClient.pExpireAt).not.toHaveBeenCalled()
     })
 
     it('updates retained tokens for a late refresh and ignores a later save of the old snapshot', async () => {
@@ -334,7 +386,7 @@ describe('getStore()', () => {
             authenticatedSessionExpiresAt: expiresAt,
             expiredSessionLogoutTokens: { refreshToken: 'old-refresh' },
         }
-        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(oldRecord), null, null])
+        redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([JSON.stringify(oldRecord), null, null])
         const request = createMock<Request>({ sessionID: 'rotated' })
         store.createSession(request, await store.get('rotated'))
         const stale = Object.assign(request.session, { csrfSecret: 'new-secret' })
@@ -403,7 +455,7 @@ describe('getStore()', () => {
         expect(JSON.parse(activeJson)).not.toHaveProperty('pendingSignIn')
 
         now.mockReturnValue(expiresAt)
-        redisClient.mGet.mockResolvedValueOnce([null, null, JSON.stringify(pendingData)])
+        redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([null, JSON.stringify(pendingData), null])
         expect(await store.get('reauth')).toEqual(JSON.parse(JSON.stringify(pendingData)))
 
         await store.destroy('reauth')

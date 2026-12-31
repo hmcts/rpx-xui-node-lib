@@ -17,7 +17,7 @@ declare module 'express-session' {
         expiredSessionLogoutTokens?: SessionLogoutTokens
         pendingSignIn?: { key: string, expiresAt: number }
         [pendingSignInChanged]?: boolean
-        [anonymousAfterExpiry]?: true
+        [anonymousAfterExpiry]?: 'new' | 'loaded'
         [logoutTokensInitialized]?: boolean
         [logoutTokensRefreshed]?: boolean
     }

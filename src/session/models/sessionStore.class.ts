@@ -79,7 +79,7 @@ export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _re
         }
     }
     Object.assign(session, pending)
-    session[anonymousAfterExpiry] = true
+    session[anonymousAfterExpiry] = 'new'
     if (logoutTokens) {
         session.authenticatedSessionExpiresAt = deadline
         session.expiredSessionLogoutTokens = logoutTokens

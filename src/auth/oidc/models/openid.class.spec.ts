@@ -894,6 +894,20 @@ describe('OIDC keep-alive at the session deadline', () => {
         expect(next).toHaveBeenCalledTimes(1)
     })
 
+    it('skips refresh without introspection when the session has expired before keep-alive', async () => {
+        jest.spyOn(strategy, 'getClient').mockReturnValue({ issuer: { metadata: {} }, refresh } as unknown as Client)
+        jest.spyOn(strategy, 'isTokenExpired').mockReturnValue(true)
+        now.mockReturnValue(deadline)
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(request.user).toBeUndefined()
+        expect(request.session.expiredSessionLogoutTokens?.refreshToken).toBe('original-refresh')
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
     it('marks the logout credentials retained from a session without a deadline for initialization', async () => {
         delete request.session.authenticatedSessionExpiresAt
 
