@@ -304,7 +304,8 @@ describe('getStore()', () => {
         const logout = { cookie, authenticatedSessionExpiresAt: expiresAt, expiredSessionLogoutTokens: { idToken: 'stale-id' } }
         redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(logout), null, null])
         const request = createMock<Request>({ sessionID: 'expired' })
-        const anonymous = Object.assign(store.createSession(request, await store.get('expired')), { csrfSecret: 'new-secret' })
+        store.createSession(request, await store.get('expired'))
+        const anonymous = Object.assign(request.session, { csrfSecret: 'new-secret' })
 
         await store.set('expired', anonymous)
 
@@ -316,9 +317,11 @@ describe('getStore()', () => {
 
         now.mockReturnValue(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
         redisClient.mGet.mockResolvedValueOnce([null, null, null, data])
-        const restored = store.createSession(request, await store.get('expired'))
+        const restored = await new Promise<session.SessionData | undefined>((resolve, reject) => {
+            store.load('expired', (error, loaded) => error ? reject(error) : resolve(loaded))
+        })
         expect(restored).toMatchObject({ csrfSecret: 'new-secret' })
-        await store.touch('expired', restored)
+        await store.touch('expired', restored!)
         expect(redisClient.pExpireAt).toHaveBeenCalledWith(anonymousKey, Date.now() + 3600_000)
     })
 
@@ -333,7 +336,8 @@ describe('getStore()', () => {
         }
         redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(oldRecord), null, null])
         const request = createMock<Request>({ sessionID: 'rotated' })
-        const stale = Object.assign(store.createSession(request, await store.get('rotated')), { csrfSecret: 'new-secret' })
+        store.createSession(request, await store.get('rotated'))
+        const stale = Object.assign(request.session, { csrfSecret: 'new-secret' })
         const rotated = { ...oldRecord, expiredSessionLogoutTokens: { refreshToken: 'new-refresh' } }
 
         await store.set('rotated', { ...rotated, [logoutTokensRefreshed]: true })

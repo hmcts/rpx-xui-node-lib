@@ -47,11 +47,11 @@ class ExpiringRedisStore extends RedisStore {
     }
 
     public override createSession(req: Request, data: SessionData): Session & SessionData {
-        const session = super.createSession(req, data)
+        super.createSession(req, data)
         if (data[anonymousAfterExpiry]) {
-            session[anonymousAfterExpiry] = true
+            req.session[anonymousAfterExpiry] = true
         }
-        return session
+        return req.session
     }
 
     public override set(sid: string, session: SessionData, callback?: RedisCallback): Promise<void> {
