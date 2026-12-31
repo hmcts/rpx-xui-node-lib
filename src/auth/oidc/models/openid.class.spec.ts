@@ -206,13 +206,15 @@ test('OIDC loginHandler ignores non-string login_hint values', async () => {
 })
 
 test('OIDC jwTokenExpired', () => {
-    let jwtData = { exp: new Date('Jun 04, 2020').getTime() / 1000 }
-    let isTokenExpired = oidc.jwTokenExpired(jwtData)
-    expect(isTokenExpired).toBeTruthy()
-
-    jwtData = { exp: new Date().getTime() / 1000 }
-    isTokenExpired = oidc.jwTokenExpired(jwtData)
-    expect(isTokenExpired).toBeFalsy()
+    const now = Date.UTC(2026, 0, 1)
+    jest.useFakeTimers({ now })
+    try {
+        const nowSeconds = now / 1000
+        expect(oidc.jwTokenExpired({ exp: nowSeconds - 1 })).toBe(true)
+        expect(oidc.jwTokenExpired({ exp: nowSeconds })).toBe(false)
+    } finally {
+        jest.useRealTimers()
+    }
 })
 
 test('OIDC configure initializePassport', () => {
