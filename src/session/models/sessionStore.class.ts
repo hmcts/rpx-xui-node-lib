@@ -22,37 +22,60 @@ export function isAuthenticatedSessionExpired(req: SessionExpiryRequest): boolea
     return typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || Date.now() >= expiresAt
 }
 
+export function getPendingSignInSession(session: session.SessionData, now: number): (session.SessionData & Record<string, unknown>) | undefined {
+    const stored = session as MySessionData
+    const pendingSignIn = stored.pendingSignIn
+    if (!pendingSignIn || pendingSignIn.expiresAt <= now || !stored[pendingSignIn.key]) {
+        return undefined
+    }
+
+    return {
+        cookie: stored.cookie,
+        pendingSignIn,
+        callbackURL: stored.callbackURL,
+        [pendingSignIn.key]: stored[pendingSignIn.key],
+    }
+}
+
 export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _res: Response, next: NextFunction): void {
     const session = req.session as MySessionData
     if (!req.getAuthenticatedSessionExpiry || !session) {
         return next()
     }
 
+    const now = Date.now()
+    const pendingSignIn = session.pendingSignIn
+    if (pendingSignIn && pendingSignIn.expiresAt <= now) {
+        delete session[pendingSignIn.key]
+        delete session.pendingSignIn
+    }
+
     const expiresAt = session.authenticatedSessionExpiresAt
-    const canRetainLogoutTokens = typeof expiresAt === 'number' && Number.isFinite(expiresAt)
-        && Date.now() < expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS
+    const deadline = typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? expiresAt : now
+    const withinLogoutWindow = now < deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS
+    if (!isAuthenticatedSessionExpired(req) && !(session.expiredSessionLogoutTokens && !withinLogoutWindow)) {
+        return next()
+    }
 
-    if (isAuthenticatedSessionExpired(req)) {
-        req.user = undefined
-        const logoutTokens = getSessionLogoutTokens(session)
-        if (!canRetainLogoutTokens || !logoutTokens) {
-            session.regenerate(next)
-            return
-        }
-
-        // Keep only the information needed by IdAM logout under the existing session ID.
-        for (const key of Object.keys(session)) {
-            if (key !== 'cookie') {
-                delete session[key]
-            }
-        }
-        session.authenticatedSessionExpiresAt = expiresAt
-        session.expiredSessionLogoutTokens = logoutTokens
-    } else if (session.expiredSessionLogoutTokens && !canRetainLogoutTokens) {
+    req.user = undefined
+    const logoutTokens = withinLogoutWindow ? getSessionLogoutTokens(session) : undefined
+    const pending = getPendingSignInSession(session, now)
+    if (!logoutTokens && !pending) {
         session.regenerate(next)
         return
     }
 
+    // Keep only the data needed by sign-out and a pending authorization request.
+    for (const key of Object.keys(session)) {
+        if (key !== 'cookie') {
+            delete session[key]
+        }
+    }
+    Object.assign(session, pending)
+    if (logoutTokens) {
+        session.authenticatedSessionExpiresAt = deadline
+        session.expiredSessionLogoutTokens = logoutTokens
+    }
     next()
 }
 

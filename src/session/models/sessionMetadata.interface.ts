@@ -6,10 +6,14 @@ export interface SessionLogoutTokens {
     idToken?: string
 }
 
+export const pendingSignInChanged = Symbol('pendingSignInChanged')
+
 declare module 'express-session' {
     interface SessionData {
         authenticatedSessionExpiresAt?: number
         expiredSessionLogoutTokens?: SessionLogoutTokens
+        pendingSignIn?: { key: string, expiresAt: number }
+        [pendingSignInChanged]?: boolean
     }
 }
 

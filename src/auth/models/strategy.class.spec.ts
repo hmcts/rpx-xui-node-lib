@@ -1,6 +1,6 @@
 import express, { ErrorRequestHandler, Router } from 'express'
 import session from 'express-session'
-import { Passport } from 'passport'
+import passport, { Passport, Strategy as PassportStrategy } from 'passport'
 import { Server } from 'http'
 import { AddressInfo } from 'net'
 import { AUTH } from '../auth.constants'
@@ -175,6 +175,7 @@ describe('authenticated session expiry', () => {
     const signInTime = Date.parse('2026-07-15T12:00:00Z')
     const deadline = Date.parse('2026-07-15T23:00:00Z')
     const getExpiry = jest.fn((signedInAt: number) => signedInAt < deadline ? deadline : deadline + 86_400_000)
+    const authorizationKey = 'test-authorization'
     const user = {
         userinfo: { uid: 'test-user', roles: ['caseworker'] },
         tokenset: { accessToken: 'test-access-token', refreshToken: 'test-refresh-token', idToken: 'test-id-token' },
@@ -207,19 +208,23 @@ describe('authenticated session expiry', () => {
         }
         strategy.loginHandler = async (req, res) => {
             const pending = req.session as MySessionData
-            pending.testAuthorizationState = 'pending-state'
-            expect(pending.authenticatedSessionExpiresAt).toBeUndefined()
-            expect(req.isAuthenticated()).toBe(false)
+            pending[authorizationKey] = { state: 'pending-state' }
             res.redirect('https://idam.test/authorize?state=pending-state')
         }
-        strategy.callbackHandler = async (req, res, next) => {
-            const pending = req.session as MySessionData
-            if (pending.testAuthorizationState !== req.query.state) {
-                res.sendStatus(400)
-                return
-            }
-            strategy.verifyLogin(req, user, next, res)
+        const idam: PassportStrategy = {
+            authenticate(req) {
+                const pending = req.session as MySessionData
+                const state = pending[authorizationKey]?.state
+                delete pending[authorizationKey]
+                if (!state || state !== req.query.state) {
+                    this.fail({ message: 'Invalid authorization request state.' })
+                    return
+                }
+                const roles = req.query.denied ? ['citizen'] : user.userinfo.roles
+                this.success({ ...user, userinfo: { ...user.userinfo, roles } })
+            },
         }
+        passport.use('test', idam)
         const store = new TestSessionStore()
         app.use(store.configure({
             cookie: { httpOnly: true, secure: false },
@@ -231,6 +236,7 @@ describe('authenticated session expiry', () => {
         }))
         strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (_req, res) => res.sendStatus(204))
         app.use(strategy.configure({
+            allowRolesRegex: '^caseworker$',
             authorizationURL: 'https://idam.test/login',
             callbackURL: AUTH.ROUTE.OAUTH_CALLBACK,
             clientID: 'test-app',
@@ -241,9 +247,9 @@ describe('authenticated session expiry', () => {
             ssoLogoutURL: 'https://idam.test/o/endSession',
             responseTypes: ['code'],
             scope: 'openid profile',
+            sessionKey: authorizationKey,
             tokenEndpointAuthMethod: 'client_secret_post',
             tokenURL: 'https://idam.test/token',
-            useCSRF: false,
             useRoutes: true,
         }))
         app.get('/test-login', (req, res, next) => strategy.verifyLogin(req, user, next, res))
@@ -258,7 +264,7 @@ describe('authenticated session expiry', () => {
             res.json({ expiresAt: stored.authenticatedSessionExpiresAt })
         })
         const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
-            res.status(500).json({ message: error.message })
+            res.status(error.status ?? 500).json({ message: error.message })
         }
         app.use(errorHandler)
 
@@ -274,6 +280,7 @@ describe('authenticated session expiry', () => {
     })
 
     afterAll(async () => {
+        passport.unuse('test')
         if (!server?.listening) {
             return
         }
@@ -283,14 +290,24 @@ describe('authenticated session expiry', () => {
         })
     })
 
-    async function signIn(path = '/test-login'): Promise<HeadersInit> {
+    function cookieFrom(response: Awaited<ReturnType<typeof fetch>>, name: string): string | undefined {
+        return response.headers.getSetCookie().find(cookie => cookie.startsWith(`${name}=`))?.split(';')[0]
+    }
+
+    async function signIn(path = '/test-login'): Promise<{ cookie: string }> {
         const response = await fetch(`${baseUrl}${path}`)
         expect(response.status).toBe(204)
-        return { cookie: response.headers.get('set-cookie')!.split(';')[0] }
+        return { cookie: cookieFrom(response, 'test-session')! }
+    }
+
+    async function csrfHeaders(headers: { cookie: string }): Promise<HeadersInit> {
+        const response = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
+        const csrf = cookieFrom(response, 'XSRF-TOKEN')!.slice('XSRF-TOKEN='.length)
+        return { ...headers, 'x-xsrf-token': decodeURIComponent(csrf) }
     }
 
     it('ends an active session when its maximum age is reached', async () => {
-        const headers = await signIn()
+        const headers = await csrfHeaders(await signIn())
         now.mockReturnValue(deadline - 1)
         const active = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
         expect(active.status).toBe(200)
@@ -306,7 +323,7 @@ describe('authenticated session expiry', () => {
     })
 
     it('keeps active users signed in before the deadline without moving it on writes', async () => {
-        const headers = await signIn()
+        const headers = await csrfHeaders(await signIn())
         now.mockReturnValue(deadline - 600_000)
         const saved = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
         expect(saved.status).toBe(200)
@@ -315,6 +332,24 @@ describe('authenticated session expiry', () => {
         now.mockReturnValue(deadline - 1)
         const keepAlive = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
         expect(await keepAlive.json()).toBe(true)
+    })
+
+    it('returns 401 when a protected POST is the first request at the deadline', async () => {
+        const headers = await csrfHeaders(await signIn())
+        now.mockReturnValue(deadline)
+
+        const response = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
+
+        expect(response.status).toBe(401)
+        expect(await response.json()).toEqual({ message: 'Unauthorized' })
+    })
+
+    it('rejects an invalid CSRF token while the session is active', async () => {
+        const headers = { ...await signIn(), 'x-xsrf-token': 'invalid-token' }
+
+        const response = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
+
+        expect(response.status).toBe(403)
     })
 
     it('ends the session when idle logout arrives before the absolute deadline', async () => {
@@ -337,7 +372,7 @@ describe('authenticated session expiry', () => {
         now.mockReturnValue(deadline)
         const expired = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
         expect(await expired.json()).toBe(false)
-        expect(expired.headers.has('set-cookie')).toBe(false)
+        expect(cookieFrom(expired, 'test-session')).toBeUndefined()
 
         const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
         expect(logout.status).toBe(302)
@@ -349,6 +384,40 @@ describe('authenticated session expiry', () => {
             'https://idam.test/session/test-access-token',
             'https://idam.test/session/test-refresh-token',
         ])
+    })
+
+    it('completes logout when IdAM rejects an access token before the deadline', async () => {
+        const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
+        revoke.mockClear()
+        revoke.mockRejectedValueOnce(new Error('Access token expired'))
+        const headers = await signIn()
+
+        const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
+
+        expect(logout.status).toBe(302)
+        expect(new URL(logout.headers.get('location')!).searchParams.get('id_token_hint')).toBe('test-id-token')
+        expect(revoke.mock.calls.map(([url]) => url)).toEqual([
+            'https://idam.test/session/test-access-token',
+            'https://idam.test/session/test-refresh-token',
+        ])
+        const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
+        expect(await status.json()).toBe(false)
+    })
+
+    it('uses the IdAM credentials when logout is the first request for a legacy session', async () => {
+        const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
+        revoke.mockClear()
+        const headers = await signIn('/test-legacy-login')
+
+        const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
+
+        expect(logout.status).toBe(302)
+        const idamRedirect = new URL(logout.headers.get('location')!)
+        expect(idamRedirect.pathname).toBe('/o/endSession')
+        expect(idamRedirect.searchParams.get('id_token_hint')).toBe('test-id-token')
+        expect(revoke).toHaveBeenCalledTimes(2)
+        const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
+        expect(await status.json()).toBe(false)
     })
 
     it('stops using the expired session credentials when the logout retention ends', async () => {
@@ -364,21 +433,72 @@ describe('authenticated session expiry', () => {
         expect(revoke).not.toHaveBeenCalled()
     })
 
-    it('completes a new sign-in started before midnight using a separate pending session', async () => {
+    it('completes a sign-in started before midnight after the old session expires', async () => {
         const oldSession = await signIn()
         now.mockReturnValue(deadline - 1)
         const login = await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers: oldSession, redirect: 'manual' })
         expect(login.status).toBe(302)
-        const pendingCookie = login.headers.get('set-cookie')!.split(';')[0]
-        expect({ cookie: pendingCookie }).not.toEqual(oldSession)
+        expect(cookieFrom(login, 'test-session')).toBeUndefined()
 
         now.mockReturnValue(deadline)
         const callbackUrl = `${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=pending-state`
-        const callback = await fetch(callbackUrl, { headers: { cookie: pendingCookie } })
+        const callback = await fetch(callbackUrl, { headers: oldSession })
         expect(callback.status).toBe(204)
-        const headers = { cookie: callback.headers.get('set-cookie')!.split(';')[0] }
+        const headers = await csrfHeaders({ cookie: cookieFrom(callback, 'test-session')! })
         const authenticated = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
         expect(await authenticated.json()).toEqual({ expiresAt: deadline + 86_400_000 })
+    })
+
+    it('keeps the old session during reauthentication and after a failed IdAM callback', async () => {
+        const headers = await signIn()
+        const login = await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers, redirect: 'manual' })
+        expect(login.status).toBe(302)
+        const status = `${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`
+        expect(await (await fetch(status, { headers })).json()).toBe(true)
+
+        const callback = await fetch(`${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=wrong-state`, { headers, redirect: 'manual' })
+
+        expect(callback.headers.get('location')).toBe(AUTH.ROUTE.EXPIRED_LOGIN_LINK)
+        expect(await (await fetch(status, { headers })).json()).toBe(true)
+    })
+
+    it('replaces the old session after reauthentication succeeds', async () => {
+        const headers = await signIn()
+        await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers, redirect: 'manual' })
+
+        const callback = await fetch(`${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=pending-state`, { headers })
+
+        expect(callback.status).toBe(204)
+        const newCookie = cookieFrom(callback, 'test-session')!
+        expect(newCookie).not.toBe(headers.cookie)
+        const status = `${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`
+        expect(await (await fetch(status, { headers: { cookie: newCookie } })).json()).toBe(true)
+        expect(await (await fetch(status, { headers })).json()).toBe(false)
+    })
+
+    it('keeps the old session when the expiry policy rejects reauthentication', async () => {
+        const headers = await signIn()
+        await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers, redirect: 'manual' })
+        getExpiry.mockImplementationOnce(() => { throw new Error('Test expiry policy failed') })
+
+        const callback = await fetch(`${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=pending-state`, { headers })
+
+        expect(callback.status).toBe(500)
+        const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
+        expect(await status.json()).toBe(true)
+    })
+
+    it('keeps the old session when the new account lacks application access', async () => {
+        const headers = await signIn()
+        await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers, redirect: 'manual' })
+
+        const callback = await fetch(`${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=pending-state&denied=true`, {
+            headers, redirect: 'manual',
+        })
+
+        expect(callback.headers.get('location')).toBe(AUTH.ROUTE.ACCESS_DENIED)
+        const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
+        expect(await status.json()).toBe(true)
     })
 
     it('forwards errors thrown by the expiry policy during sign-in', async () => {
@@ -386,7 +506,7 @@ describe('authenticated session expiry', () => {
         const login = await fetch(`${baseUrl}/test-login`)
         expect(login.status).toBe(500)
         expect(await login.json()).toEqual({ message: 'Test expiry policy failed' })
-        const cookie = login.headers.get('set-cookie')?.split(';')[0]
+        const cookie = cookieFrom(login, 'test-session')
         const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers: cookie ? { cookie } : undefined })
         expect(await status.json()).toBe(false)
     })
@@ -408,7 +528,7 @@ describe('authenticated session expiry', () => {
 
     it('gives a fresh login at the cutoff a new deadline', async () => {
         now.mockReturnValue(deadline)
-        const headers = await signIn()
+        const headers = await csrfHeaders(await signIn())
         const response = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
         expect(response.status).toBe(200)
         expect(await response.json()).toEqual({ expiresAt: deadline + 86_400_000 })

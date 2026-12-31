@@ -1,27 +1,128 @@
 import { SESSION } from '../session.constants'
-import { RedisSessionMetadata } from './sessionMetadata.interface'
+import { pendingSignInChanged, type RedisSessionMetadata } from './sessionMetadata.interface'
 import { RedisStore } from 'connect-redis'
 import { createClient, RedisClientType } from 'redis'
-import { getSessionLogoutTokens, SessionStore } from './sessionStore.class'
+import { getPendingSignInSession, getSessionLogoutTokens, SessionStore } from './sessionStore.class'
 import { Router } from 'express'
 import type { SessionData } from 'express-session'
 import { getLogger, XuiLogger } from '../../common'
 
 const DEFAULT_TTL_SECONDS = 86400
 
-function capSessionTtl(session: SessionData, configuredTtl: number): number {
-    const now = Date.now()
-    const slidingTtl = session.cookie?.expires
-        ? Math.ceil((new Date(session.cookie.expires).getTime() - now) / 1000)
-        : configuredTtl
-    const expiresAt = session.authenticatedSessionExpiresAt
-    if (expiresAt === undefined) {
-        return slidingTtl
+type RedisCallback<T = void> = (error?: unknown, data?: T) => void
+
+function completeRedisOperation<T>(operation: Promise<T>, callback?: RedisCallback<T>): Promise<T | void> {
+    return callback ? operation.then(data => callback(null, data), error => callback(error)) : operation
+}
+
+class ExpiringRedisStore extends RedisStore {
+    private readonly companionPrefix: string
+
+    constructor(private readonly connection: RedisClientType, prefix: string, private readonly slidingTtl: number) {
+        super({ client: connection, prefix, ttl: slidingTtl })
+        this.companionPrefix = `xui:session-companions:${this.prefix}`
     }
 
-    // The middleware enforces the session deadline. Redis retains the logout data briefly afterward.
-    const retainUntil = getSessionLogoutTokens(session) ? expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS : expiresAt
-    return Math.min(slidingTtl, Math.ceil((retainUntil - now) / 1000))
+    private keys(sid: string): [string, string, string] {
+        const sessionKey = `${this.prefix}${sid}`
+        // Keep the records for this session in the same Redis hash slot.
+        const companionKey = `${this.companionPrefix}{${sessionKey}}`
+        return [sessionKey, `${companionKey}:logout`, `${companionKey}:signin`]
+    }
+
+    private slidingExpiry(session: SessionData, now: number): number {
+        return session.cookie?.expires ? new Date(session.cookie.expires).getTime() : now + this.slidingTtl * 1000
+    }
+
+    public override get(sid: string, callback?: RedisCallback<SessionData | null>): Promise<SessionData | null | void> {
+        const operation = this.connection.mGet(this.keys(sid)).then(records => {
+            const [active, logout, pending] = records.map(record => record ? JSON.parse(record) as SessionData : null)
+            const stored = active ?? logout ?? pending
+            return stored ? { ...pending, ...stored } : null
+        })
+        return completeRedisOperation(operation, callback)
+    }
+
+    public override set(sid: string, session: SessionData, callback?: RedisCallback): Promise<void> {
+        if (session.authenticatedSessionExpiresAt === undefined && !session.pendingSignIn) {
+            return super.set(sid, session, callback)
+        }
+        return completeRedisOperation(this.writeSession(sid, session), callback)
+    }
+
+    private async writeSession(sid: string, session: SessionData): Promise<void> {
+        const expiresAt = session.authenticatedSessionExpiresAt
+        const pendingSignIn = session.pendingSignIn
+        const now = Date.now()
+        const slidingExpiry = this.slidingExpiry(session, now)
+        const [sessionKey, logoutKey, pendingKey] = this.keys(sid)
+        const transaction = this.connection.multi()
+        const write = (key: string, data: SessionData, deadline: number): void => {
+            transaction.set(key, JSON.stringify(data), { expiration: { type: 'PX', value: Math.ceil(deadline - now) } })
+            transaction.pExpireAt(key, Math.ceil(deadline))
+        }
+        const authenticatedExpiry = Math.min(expiresAt ?? now, slidingExpiry)
+        if (authenticatedExpiry > now) {
+            const data: SessionData & Record<string, unknown> = { ...session }
+            delete data.pendingSignIn
+            delete data.expiredSessionLogoutTokens
+            if (pendingSignIn) {
+                delete data[pendingSignIn.key]
+                delete data.callbackURL
+            }
+            write(sessionKey, data, authenticatedExpiry)
+        } else {
+            transaction.del(sessionKey)
+        }
+
+        const logoutExpiry = Math.min((expiresAt ?? now) + SESSION.EXPIRED_LOGOUT_RETENTION_MS, slidingExpiry)
+        const logoutTokens = getSessionLogoutTokens(session)
+        if (expiresAt !== undefined && logoutTokens && logoutExpiry > now) {
+            const data: SessionData = {
+                cookie: session.cookie,
+                authenticatedSessionExpiresAt: expiresAt,
+                expiredSessionLogoutTokens: logoutTokens,
+            }
+            write(logoutKey, data, logoutExpiry)
+        } else {
+            transaction.del(logoutKey)
+        }
+
+        if (session[pendingSignInChanged]) {
+            const pending = getPendingSignInSession(session, now)
+            if (pending?.pendingSignIn) {
+                write(pendingKey, pending, pending.pendingSignIn.expiresAt)
+            } else {
+                transaction.del(pendingKey)
+            }
+        }
+        await transaction.exec()
+    }
+
+    public override touch(sid: string, session: SessionData, callback?: RedisCallback): Promise<void> {
+        const expiresAt = session.authenticatedSessionExpiresAt
+        if (expiresAt === undefined) {
+            return super.touch(sid, session, callback)
+        }
+
+        const [sessionKey, logoutKey] = this.keys(sid)
+        const slidingExpiry = this.slidingExpiry(session, Date.now())
+        const operation = this.connection.multi()
+            .pExpireAt(sessionKey, Math.ceil(Math.min(expiresAt, slidingExpiry)))
+            .pExpireAt(logoutKey, Math.ceil(Math.min(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS, slidingExpiry)))
+            .exec()
+        return completeRedisOperation(operation.then(() => undefined), callback)
+    }
+
+    public override destroy(sid: string, callback?: RedisCallback): Promise<void> {
+        return completeRedisOperation(this.connection.del(this.keys(sid)).then(() => undefined), callback)
+    }
+
+    public override clear(callback?: RedisCallback): Promise<void> {
+        const companions = new RedisStore({ client: this.connection, prefix: this.companionPrefix })
+        const operation = Promise.all([super.clear(), companions.clear()])
+        return completeRedisOperation(operation.then(() => undefined), callback)
+    }
 }
 
 export class RedisSessionStore extends SessionStore {
@@ -45,13 +146,10 @@ export class RedisSessionStore extends SessionStore {
             this.emitEvent(SESSION.EVENT.REDIS_CLIENT_ERROR, error)
         })
 
-        return new RedisStore({
-            client: this.redisClient,
-            prefix: options.redisStoreOptions.redisKeyPrefix,
-            ttl: options.getAuthenticatedSessionExpiry
-                ? (session) => capSessionTtl(session, ttl ?? DEFAULT_TTL_SECONDS)
-                : ttl,
-        })
+        const prefix = options.redisStoreOptions.redisKeyPrefix
+        return options.getAuthenticatedSessionExpiry
+            ? new ExpiringRedisStore(this.redisClient, prefix, ttl ?? DEFAULT_TTL_SECONDS)
+            : new RedisStore({ client: this.redisClient, prefix, ttl })
     }
 
     // TODO: This should be a pure function. Remove side effecting on redisClient,

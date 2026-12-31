@@ -1,6 +1,6 @@
 import { RedisSessionStore } from './redisSessionStore.class'
 import { createMock } from '@golevelup/ts-jest';
-import { RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
+import { pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
 import * as redis from 'redis'
 import { RedisClientType } from 'redis'
 import { Router } from 'express'
@@ -216,15 +216,21 @@ describe('getStore()', () => {
         expect(store.ttl).toEqual(86400)
     })
 
-    it('caps Redis writes and touches at the session and logout deadlines', async () => {
-        const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
-        const expiresAt = 4001
-        const redisClient = createMock<RedisClientType>({
+    function expiryStore(expiresAt: number, redisTtl = 3600) {
+        const transaction = {
+            set: jest.fn().mockReturnThis(),
+            pExpireAt: jest.fn().mockReturnThis(),
+            del: jest.fn().mockReturnThis(),
+            exec: jest.fn().mockResolvedValue([]),
+        }
+        const redisClient = {
             connect: jest.fn().mockResolvedValue(undefined),
+            on: jest.fn(),
             set: jest.fn().mockResolvedValue('OK'),
-            expire: jest.fn().mockResolvedValue(1),
             del: jest.fn().mockResolvedValue(1),
-        })
+            mGet: jest.fn(),
+            multi: jest.fn().mockReturnValue(transaction),
+        }
         jest.spyOn(redis, 'createClient').mockReturnValue(redisClient as unknown as ReturnType<typeof redis.createClient>)
         const store = new RedisSessionStore().getStore({
             cookie: { httpOnly: true, secure: false },
@@ -233,46 +239,120 @@ describe('getStore()', () => {
             saveUninitialized: false,
             secret: 'test-only',
             getAuthenticatedSessionExpiry: () => expiresAt,
-            redisStoreOptions: { redisKeyPrefix: 'test:', redisCloudUrl: 'redis://localhost:6379', redisTtl: 3600 },
+            redisStoreOptions: { redisKeyPrefix: 'test:', redisCloudUrl: 'redis://localhost:6379', redisTtl },
         })
-        const sessionData = { cookie: new session.Cookie(), authenticatedSessionExpiresAt: expiresAt }
+        return { store, redisClient, transaction }
+    }
 
-        await store.set('anonymous', { cookie: new session.Cookie() })
+    it('caps authenticated writes and touches at the deadline and stores logout tokens separately', async () => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const expiresAt = 4001
+        const { store, redisClient, transaction } = expiryStore(expiresAt)
+        const cookie = new session.Cookie()
+        const tokenset = { accessToken: 'access-token', refreshToken: 'refresh-token', idToken: 'id-token' }
+        const sessionData = {
+            cookie,
+            authenticatedSessionExpiresAt: expiresAt,
+            passport: { user: { tokenset, userinfo: { uid: 'test-user' } } },
+            applicationState: 'private-to-the-authenticated-session',
+        }
+
+        await store.set('anonymous', { cookie })
         expect(redisClient.set).toHaveBeenLastCalledWith('test:anonymous', expect.any(String), { expiration: { type: 'EX', value: 3600 } })
         await store.set('active', sessionData)
-        expect(redisClient.set).toHaveBeenLastCalledWith('test:active', expect.any(String), { expiration: { type: 'EX', value: 4 } })
+        expect(transaction.set).toHaveBeenCalledWith('test:active', JSON.stringify(sessionData), {
+            expiration: { type: 'PX', value: expiresAt - 1000 },
+        })
+        const logoutKey = 'xui:session-companions:test:{test:active}:logout'
+        const logoutData = { cookie, authenticatedSessionExpiresAt: expiresAt, expiredSessionLogoutTokens: tokenset }
+        const logoutExpiresAt = expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS
+        expect(transaction.set).toHaveBeenCalledWith(logoutKey, JSON.stringify(logoutData), {
+            expiration: { type: 'PX', value: logoutExpiresAt - 1000 },
+        })
+        expect(transaction.pExpireAt).toHaveBeenCalledWith('test:active', expiresAt)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, logoutExpiresAt)
+        expect(transaction.exec).toHaveBeenCalledTimes(1)
 
+        transaction.pExpireAt.mockClear()
         now.mockReturnValue(expiresAt - 1)
         await store.touch('active', sessionData)
-        expect(redisClient.expire).toHaveBeenLastCalledWith('test:active', 1)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith('test:active', expiresAt)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, logoutExpiresAt)
 
         now.mockReturnValue(expiresAt)
-        await store.touch('active', sessionData)
+        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(logoutData), null])
+        expect(await store.get('active')).toEqual(JSON.parse(JSON.stringify(logoutData)))
+        transaction.set.mockClear()
         await store.set('active', sessionData)
-        expect(redisClient.expire).toHaveBeenLastCalledWith('test:active', 0)
-        expect(redisClient.del).toHaveBeenCalledWith(['test:active'])
-        expect(redisClient.set).toHaveBeenCalledTimes(2)
-
-        const logoutRetentionSeconds = SESSION.EXPIRED_LOGOUT_RETENTION_MS / 1000
-        const activeWithTokens = { ...sessionData, passport: { user: { tokenset: { idToken: 'test-id-token' } } } }
-        now.mockReturnValue(expiresAt - 1)
-        await store.set('with-logout', activeWithTokens)
-        expect(redisClient.set).toHaveBeenLastCalledWith('test:with-logout', expect.any(String), {
-            expiration: { type: 'EX', value: logoutRetentionSeconds + 1 },
+        expect(transaction.del).toHaveBeenCalledWith('test:active')
+        expect(transaction.set).toHaveBeenCalledTimes(1)
+        expect(transaction.set).toHaveBeenCalledWith(logoutKey, JSON.stringify(logoutData), {
+            expiration: { type: 'PX', value: SESSION.EXPIRED_LOGOUT_RETENTION_MS },
         })
 
-        const expiredWithTokens = { ...sessionData, expiredSessionLogoutTokens: { idToken: 'test-id-token' } }
+        now.mockReturnValue(logoutExpiresAt)
+        transaction.set.mockClear()
+        await store.set('active', logoutData)
+        expect(transaction.set).not.toHaveBeenCalled()
+        expect(transaction.del).toHaveBeenCalledWith(logoutKey)
+    })
+
+    it('keeps the sliding Redis timeout when it ends before the authentication deadline', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const expiresAt = 9000
+        const { store, transaction } = expiryStore(expiresAt, 2)
+        const data = {
+            cookie: new session.Cookie(),
+            authenticatedSessionExpiresAt: expiresAt,
+            passport: { user: { tokenset: { idToken: 'id-token' } } },
+        }
+
+        await store.set('idle', data)
+        const logoutKey = 'xui:session-companions:test:{test:idle}:logout'
+        expect(transaction.pExpireAt).toHaveBeenCalledWith('test:idle', 3000)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, 3000)
+        transaction.pExpireAt.mockClear()
+        await store.touch('idle', data)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith('test:idle', 3000)
+        expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, 3000)
+    })
+
+    it('stores pending sign-in state with its own expiry and restores it after the authenticated record expires', async () => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const expiresAt = 4001
+        const { store, redisClient, transaction } = expiryStore(expiresAt)
+        const cookie = new session.Cookie()
+        const pendingSignIn = { key: 'openid', expiresAt: 15_000 }
+        const openid = { state: 'state', nonce: 'nonce', code_verifier: 'verifier' }
+        const callbackURL = 'https://service.test/oauth2/callback'
+        const sessionData = {
+            cookie,
+            authenticatedSessionExpiresAt: expiresAt,
+            passport: { user: { tokenset: { idToken: 'id-token' } } },
+            pendingSignIn,
+            openid,
+            callbackURL,
+            [pendingSignInChanged]: true,
+        }
+
+        await store.set('reauth', sessionData)
+
+        const pendingKey = 'xui:session-companions:test:{test:reauth}:signin'
+        const pendingData = { cookie, pendingSignIn, callbackURL, openid }
+        expect(transaction.set).toHaveBeenCalledWith(pendingKey, JSON.stringify(pendingData), {
+            expiration: { type: 'PX', value: pendingSignIn.expiresAt - 1000 },
+        })
+        expect(transaction.pExpireAt).toHaveBeenCalledWith(pendingKey, pendingSignIn.expiresAt)
+        const [, activeJson] = transaction.set.mock.calls[0]
+        expect(JSON.parse(activeJson)).not.toHaveProperty('openid')
+        expect(JSON.parse(activeJson)).not.toHaveProperty('pendingSignIn')
+
         now.mockReturnValue(expiresAt)
-        await store.set('with-logout', expiredWithTokens)
-        expect(redisClient.set).toHaveBeenLastCalledWith('test:with-logout', expect.any(String), {
-            expiration: { type: 'EX', value: logoutRetentionSeconds },
-        })
+        redisClient.mGet.mockResolvedValueOnce([null, null, JSON.stringify(pendingData)])
+        expect(await store.get('reauth')).toEqual(JSON.parse(JSON.stringify(pendingData)))
 
-        now.mockReturnValue(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
-        await store.touch('with-logout', expiredWithTokens)
-        await store.set('with-logout', expiredWithTokens)
-        expect(redisClient.expire).toHaveBeenLastCalledWith('test:with-logout', 0)
-        expect(redisClient.del).toHaveBeenLastCalledWith(['test:with-logout'])
+        await store.destroy('reauth')
+        expect(redisClient.del).toHaveBeenCalledWith(['test:reauth', 'xui:session-companions:test:{test:reauth}:logout', pendingKey])
     })
 
     it('should log and emit redis client errors when connect rejects.', async () => {

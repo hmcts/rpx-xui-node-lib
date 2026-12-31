@@ -23,6 +23,8 @@ import { MySessionData } from '../../models/sessionData.interface'
 import type { SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
 import { enforceAuthenticatedSessionExpiry, isAuthenticatedSessionExpired } from '../../../session/models/sessionStore.class'
 
+const AUTH_ROUTES_WITHOUT_REFRESH = new Set([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])
+
 export class OpenID extends AuthStrategy {
     protected issuer: Issuer<Client> | undefined
     protected client: Client | undefined
@@ -91,7 +93,7 @@ export class OpenID extends AuthStrategy {
 
         if (
             !reqsession?.passport?.user ||
-            (req.getAuthenticatedSessionExpiry && (req.path === AUTH.ROUTE.LOGIN || req.path === AUTH.ROUTE.LOGOUT))
+            (req.getAuthenticatedSessionExpiry && AUTH_ROUTES_WITHOUT_REFRESH.has(req.path))
         ) {
             return next()
         }
@@ -255,6 +257,12 @@ export class OpenID extends AuthStrategy {
 
     public getClient = (): Client | undefined => {
         return this.client
+    }
+
+    protected getAuthorizationSessionKey(): string {
+        const discoveredIssuer = this.client?.issuer.issuer
+        const issuer = typeof discoveredIssuer === 'string' ? discoveredIssuer : this.options.issuerURL
+        return this.options.sessionKey || `oidc:${new URL(issuer).hostname}`
     }
 
     /**

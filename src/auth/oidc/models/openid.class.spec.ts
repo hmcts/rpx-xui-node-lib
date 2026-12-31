@@ -822,7 +822,7 @@ describe('OIDC keep-alive at the session deadline', () => {
         strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, success)
     })
 
-    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT])('skips token checks on %s when session expiry is enabled', async (path) => {
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])('skips token checks on %s when session expiry is enabled', async (path) => {
         Object.assign(request, { path })
 
         await strategy.keepAliveHandler(request, {} as Response, next)
@@ -832,7 +832,7 @@ describe('OIDC keep-alive at the session deadline', () => {
         expect(next).toHaveBeenCalledTimes(1)
     })
 
-    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT])('refreshes on %s when session expiry is disabled', async (path) => {
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])('refreshes on %s when session expiry is disabled', async (path) => {
         Object.assign(request, { path, getAuthenticatedSessionExpiry: undefined })
         const response = {} as Response
 
