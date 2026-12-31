@@ -61,6 +61,8 @@ export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _re
     const deadline = hasDeadline ? expiresAt : now
     const withinLogoutWindow = now < deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS
     const authenticatedSessionExpired = isAuthenticatedSessionExpired(req)
+    // Record expiry before regeneration or cleanup removes the evidence needed for this request.
+    req.hadExpiredAuthenticatedSession ||= authenticatedSessionExpired || Boolean(session.expiredSessionLogoutTokens)
     if (!authenticatedSessionExpired && session.expiredSessionLogoutTokens && !withinLogoutWindow) {
         req.user = undefined
         delete session.authenticatedSessionExpiresAt

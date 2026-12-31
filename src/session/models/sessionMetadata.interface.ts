@@ -40,6 +40,7 @@ export interface SessionMetadata {
 }
 
 export interface SessionExpiryRequest extends Request {
+    hadExpiredAuthenticatedSession?: boolean
     sessionStore: Request['sessionStore'] & {
         prepareAnonymousCsrf?: (sid: string, session: SessionData) => Promise<void>
     }

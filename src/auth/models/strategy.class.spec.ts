@@ -7,6 +7,7 @@ import { AUTH } from '../auth.constants'
 import { http, XuiLogger } from '../../common'
 import { SessionStore } from '../../session/models/sessionStore.class'
 import { SESSION } from '../../session/session.constants'
+import type { SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
 import type { MySessionData } from './sessionData.interface'
 import { Strategy } from './strategy.class'
 
@@ -98,6 +99,7 @@ describe('login session fixation protection', () => {
     let server: Server
     let baseUrl: string
     let store: session.MemoryStore
+    const deadline = Date.parse('2030-07-15T23:00:00Z')
 
     beforeEach(async () => {
         const app = express()
@@ -106,7 +108,10 @@ describe('login session fixation protection', () => {
         const user = { userinfo: { uid: 'test-user', roles: ['caseworker'] } }
         store = new session.MemoryStore()
 
-        passport.serializeUser((authenticatedUser, done) => done(null, authenticatedUser))
+        passport.serializeUser((req, authenticatedUser, done) => {
+            req.session.cookie.maxAge = 120_000
+            done(null, authenticatedUser)
+        })
         passport.deserializeUser((authenticatedUser: Express.User, done) => done(null, authenticatedUser))
         app.use(session({ secret: 'session-fixation-regression-test', resave: false, saveUninitialized: false, store }))
         app.use(passport.initialize())
@@ -118,7 +123,10 @@ describe('login session fixation protection', () => {
         strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (req, res) => {
             res.json({ sessionID: req.sessionID, anonymousMarker: req.session.anonymousMarker })
         })
-        app.get('/login', (req, res, next) => strategy.verifyLogin(req, user, next, res))
+        app.get('/login', (req: SessionExpiryRequest, res, next) => {
+            if (req.query.expiry) req.getAuthenticatedSessionExpiry = () => deadline
+            strategy.verifyLogin(req, user, next, res)
+        })
         app.get('/private', (req, res) => {
             res.sendStatus(req.isAuthenticated() ? 200 : 401)
         })
@@ -134,6 +142,26 @@ describe('login session fixation protection', () => {
             server.close((error) => error ? reject(error) : resolve())
             server.closeAllConnections()
         })
+    })
+
+    it('saves the deadline on the first authenticated write when the application handles serialization', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(deadline - 60_000)
+        const anonymous = await fetch(`${baseUrl}/anonymous`)
+        const cookie = anonymous.headers.get('set-cookie')!.split(';')[0]
+        const originalSet = store.set.bind(store)
+        const authenticatedWrites: Array<{ deadline?: number, cookieMaxAge: number | null }> = []
+        jest.spyOn(store, 'set').mockImplementation((sid, data, callback) => {
+            if ((data as MySessionData).passport?.user) {
+                authenticatedWrites.push({ deadline: data.authenticatedSessionExpiresAt, cookieMaxAge: data.cookie.originalMaxAge })
+            }
+            originalSet(sid, data, callback)
+        })
+
+        const login = await fetch(`${baseUrl}/login?expiry=true`, { headers: { cookie } })
+        expect(login.status).toBe(200)
+        expect(await login.json()).not.toHaveProperty('anonymousMarker')
+        expect(authenticatedWrites[0]).toEqual({ deadline, cookieMaxAge: 120_000 })
+        expect(login.headers.get('set-cookie')!.split(';')[0]).not.toBe(cookie)
     })
 
     test.each([false, true])('rotates the session and rejects the old cookie on login (reauthentication: %s)', async (reauthenticate) => {
@@ -278,6 +306,7 @@ describe('authenticated session expiry', () => {
             stored.passport = { user }
             res.sendStatus(204)
         })
+        app.post('/public-form', (_req, res) => res.sendStatus(204))
         app.post(['/protected', serviceCredentialPath], strategy.authenticate, (req, res) => {
             const stored = req.session as MySessionData
             stored.testState = 'updated'
@@ -380,6 +409,26 @@ describe('authenticated session expiry', () => {
         expect(await response.json()).toEqual({ message: 'Unauthorized' })
     })
 
+    it.each([undefined, 'invalid-token'])('returns 403 for an anonymous public form with CSRF token %s', async token => {
+        const headers = new Headers()
+        if (token) headers.set('x-xsrf-token', token)
+
+        const response = await fetch(`${baseUrl}/public-form`, { headers, method: 'POST' })
+
+        expect(response.status).toBe(403)
+        expect(await response.json()).toEqual({ message: 'invalid csrf token' })
+    })
+
+    it('returns 401 when expiry regenerates the session before CSRF validation', async () => {
+        const headers = await csrfHeaders(await signIn())
+        now.mockReturnValue(deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
+
+        const response = await fetch(`${baseUrl}/public-form`, { headers, method: 'POST' })
+
+        expect(response.status).toBe(401)
+        expect(await response.json()).toEqual({ message: 'Unauthorized' })
+    })
+
     it('rejects an invalid CSRF token while the session is active', async () => {
         const headers = { ...await signIn(), 'x-xsrf-token': 'invalid-token' }
 
@@ -400,10 +449,12 @@ describe('authenticated session expiry', () => {
         expect(await keepAlive.json()).toBe(false)
     })
 
-    it('preserves IdAM sign-out after expiry when revoking an old token fails', async () => {
+    const invalidToken = { response: { status: 401, data: { error: 'invalid_token' } } }
+
+    it('preserves IdAM sign-out after expiry when IdAM confirms the token is invalid', async () => {
         const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
         revoke.mockClear()
-        revoke.mockRejectedValueOnce(new Error('Already revoked'))
+        revoke.mockRejectedValueOnce(invalidToken)
         const headers = await signIn()
         now.mockReturnValue(deadline)
         const expired = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
@@ -425,7 +476,7 @@ describe('authenticated session expiry', () => {
     it('completes logout when IdAM rejects an access token before the deadline', async () => {
         const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
         revoke.mockClear()
-        revoke.mockRejectedValueOnce(new Error('Access token expired'))
+        revoke.mockRejectedValueOnce(invalidToken)
         const headers = await signIn()
 
         const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
@@ -438,6 +489,31 @@ describe('authenticated session expiry', () => {
         ])
         const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers })
         expect(await status.json()).toBe(false)
+    })
+
+    it.each([
+        ['timeout', new Error('timeout')],
+        ['upstream error', { response: { status: 503, data: { error: 'invalid_token' } } }],
+        ['invalid client credentials', { response: { status: 403, data: { error: 'invalid_client' } } }],
+    ])('keeps the logout credentials for retry after a refresh token revocation %s', async (_reason, error) => {
+        const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
+        revoke.mockClear()
+        revoke.mockResolvedValueOnce({}).mockRejectedValueOnce(error)
+        const headers = await signIn()
+        const logout = () => fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}?noredirect=true`, { headers, redirect: 'manual' })
+
+        expect((await logout()).status).toBe(502)
+        // The retry may find the access token was already revoked by the first request.
+        revoke.mockRejectedValueOnce(invalidToken)
+        const retried = await logout()
+        expect(retried.status).toBe(200)
+        expect(await retried.json()).toEqual({ message: 'You have been logged out!' })
+        expect(revoke.mock.calls.map(([url]) => url)).toEqual([
+            'https://idam.test/session/test-access-token',
+            'https://idam.test/session/test-refresh-token',
+            'https://idam.test/session/test-access-token',
+            'https://idam.test/session/test-refresh-token',
+        ])
     })
 
     it('uses the IdAM credentials when logout is the first request for a legacy session', async () => {

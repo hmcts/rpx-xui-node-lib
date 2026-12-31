@@ -1,7 +1,7 @@
 import { RedisSessionStore } from './redisSessionStore.class'
 import { enforceAuthenticatedSessionExpiry } from './sessionStore.class'
 import { createMock } from '@golevelup/ts-jest';
-import { logoutTokensRefreshed, pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
+import { logoutTokensRefreshed, pendingSignInChanged, RedisSessionMetadata, type SessionExpiryRequest, SessionMetadata } from './sessionMetadata.interface'
 import * as redis from 'redis'
 import { RedisClientType } from 'redis'
 import express, { Router, type Request, type Response } from 'express'
@@ -542,7 +542,14 @@ describe('getStore()', () => {
 
         now.mockReturnValue(expiresAt)
         redisClient.mGet.mockResolvedValueOnce([null, null]).mockResolvedValueOnce([null, JSON.stringify(pendingData), null])
-        expect(await store.get('reauth')).toEqual(JSON.parse(JSON.stringify(pendingData)))
+        const restored = await store.get('reauth')
+        expect(restored).toEqual(JSON.parse(JSON.stringify(pendingData)))
+        const request = createMock<SessionExpiryRequest>({
+            sessionID: 'reauth', getAuthenticatedSessionExpiry: () => expiresAt, hadExpiredAuthenticatedSession: false,
+        })
+        store.createSession(request, restored)
+        enforceAuthenticatedSessionExpiry(request, createMock<Response>(), jest.fn())
+        expect(request.hadExpiredAuthenticatedSession).toBeFalsy()
 
         await store.destroy('reauth')
         expect(redisClient.del).toHaveBeenCalledWith([
