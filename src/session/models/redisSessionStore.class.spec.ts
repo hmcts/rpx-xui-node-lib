@@ -4,7 +4,11 @@ import { createMock } from '@golevelup/ts-jest';
 import { logoutTokensRefreshed, pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
 import * as redis from 'redis'
 import { RedisClientType } from 'redis'
-import { Router, type Request, type Response } from 'express'
+import express, { Router, type Request, type Response } from 'express'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import { OAuth2 } from '../../auth/oauth2/models/oauth2.class'
+import { AUTH } from '../../auth/auth.constants'
 import session, { Store } from 'express-session'
 import { RedisStore } from 'connect-redis'
 import { SESSION } from '../session.constants'
@@ -231,6 +235,7 @@ describe('getStore()', () => {
             del: jest.fn().mockResolvedValue(1),
             pExpireAt: jest.fn().mockResolvedValue(1),
             mGet: jest.fn(),
+            get: jest.fn(),
             multi: jest.fn().mockReturnValue(transaction),
         }
         jest.spyOn(redis, 'createClient').mockReturnValue(redisClient as unknown as ReturnType<typeof redis.createClient>)
@@ -343,6 +348,87 @@ describe('getStore()', () => {
         await store.touch('expired', restored!)
         expect(redisClient.pExpireAt).toHaveBeenCalledWith(anonymousKey, Date.now() + 3600_000)
     })
+
+    it.each(['no anonymous record', 'a concurrently saved CSRF secret'])(
+        'accepts both CSRF cookies when keep-alive and authentication status overlap with %s', async (scenario) => {
+            const expiresAt = Date.now() - 1
+            const { store, redisClient, transaction } = expiryStore(expiresAt)
+            const records = new Map<string, string>()
+            redisClient.get.mockImplementation(async (key: string) => records.get(key) ?? null)
+            let reads = 0
+            let releaseReads!: () => void
+            const bothRead = new Promise<void>(resolve => { releaseReads = resolve })
+            redisClient.mGet.mockImplementation(async (keys: string[]) => {
+                const snapshot = keys.map(key => records.get(key) ?? null)
+                const anonymousKey = keys.find(key => key.endsWith(':anonymous'))
+                if (anonymousKey && ++reads <= 2) {
+                    if (reads === 2) {
+                        if (scenario === 'a concurrently saved CSRF secret') {
+                            records.set(anonymousKey, JSON.stringify({ cookie: new session.Cookie(), csrfSecret: 'already-issued' }))
+                        }
+                        releaseReads()
+                    }
+                    await bothRead
+                }
+                return snapshot
+            })
+            transaction.set.mockImplementation((key: string, value: string, { condition }: { condition?: string }) => {
+                const allowed = condition === 'NX' ? !records.has(key) : condition !== 'XX' || records.has(key)
+                if (allowed) {
+                    records.set(key, value)
+                }
+                transaction.exec.mockResolvedValueOnce([0, allowed ? 'OK' : null])
+                return transaction
+            })
+
+            const app = express()
+            const sessionStore = new RedisSessionStore()
+            jest.spyOn(sessionStore, 'getClassStore').mockReturnValue(store)
+            app.use(sessionStore.configure({
+                cookie: { httpOnly: true, secure: false }, name: 'test-session', secret: 'test-only',
+                resave: false, saveUninitialized: false, getAuthenticatedSessionExpiry: () => expiresAt,
+            }))
+            app.get('/seed', (req, res) => {
+                Object.assign(req.session, { draft: 'initial session' })
+                records.set(`xui:session-companions:test:{test:${req.sessionID}}:logout`, JSON.stringify({
+                    cookie: new session.Cookie(), authenticatedSessionExpiresAt: expiresAt, expiredSessionLogoutTokens: { idToken: 'old-id' },
+                }))
+                res.sendStatus(204)
+            })
+            const router = Router()
+            const strategy = new OAuth2(router)
+            strategy.initializePassport()
+            strategy.initialiseCSRF()
+            router.get([AUTH.ROUTE.KEEPALIVE_ROUTE, AUTH.ROUTE.DEFAULT_AUTH_ROUTE], strategy.authRouteHandler)
+            router.post('/form', (_req, res) => res.sendStatus(204))
+            app.use(router)
+
+            const server = app.listen(0, '127.0.0.1')
+            try {
+                await once(server, 'listening')
+                const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+                async function newSessionCookie() {
+                    const response = await fetch(`${baseUrl}/seed`)
+                    return response.headers.get('set-cookie')!.split(';')[0]
+                }
+                const cookie = await newSessionCookie()
+                const otherSessionCookie = await newSessionCookie()
+                const responses = await Promise.all([AUTH.ROUTE.KEEPALIVE_ROUTE, AUTH.ROUTE.DEFAULT_AUTH_ROUTE]
+                    .map(route => fetch(baseUrl + route, { headers: { cookie } })))
+                for (const response of responses) {
+                    expect(await response.json()).toBe(false)
+                    const tokenCookie = response.headers.getSetCookie().find(header => header.startsWith('XSRF-TOKEN='))!
+                    const token = decodeURIComponent(tokenCookie.split(';')[0].slice('XSRF-TOKEN='.length))
+                    const submit = (sessionCookie: string) => fetch(`${baseUrl}/form`, {
+                        method: 'POST', headers: { cookie: sessionCookie, 'x-xsrf-token': token },
+                    })
+                    expect((await submit(cookie)).status).toBe(204)
+                    expect((await submit(otherSessionCookie)).status).toBe(401)
+                }
+            } finally {
+                await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+            }
+        })
 
     it('prevents a request crossing the deadline from replacing anonymous form state or its idle expiry', async () => {
         const expiresAt = 4000

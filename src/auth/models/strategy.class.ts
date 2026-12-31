@@ -10,8 +10,8 @@ import { generators } from 'openid-client'
 import csrf from '@dr.pogodin/csurf'
 import { MySessionData } from './sessionData.interface'
 import { jwtDecode } from 'jwt-decode'
-import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens, isAuthenticatedSessionExpired } from '../../session/models/sessionStore.class'
-import { pendingSignInChanged, type SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
+import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens, hasSerializedUser, isAuthenticatedSessionExpired } from '../../session/models/sessionStore.class'
+import { anonymousAfterExpiry, pendingSignInChanged, type SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
 import { SESSION } from '../../session/session.constants'
 
 export abstract class Strategy extends events.EventEmitter {
@@ -345,7 +345,7 @@ export abstract class Strategy extends events.EventEmitter {
         if (!req.getAuthenticatedSessionExpiry || session?.[pendingSignInChanged]) {
             return
         }
-        if (session?.passport?.user || session?.expiredSessionLogoutTokens || session?.pendingSignIn) {
+        if (hasSerializedUser(session) || session?.expiredSessionLogoutTokens || session?.pendingSignIn) {
             session.pendingSignIn = {
                 key: this.getAuthorizationSessionKey(),
                 expiresAt: Date.now() + SESSION.PENDING_SIGN_IN_TTL_MS,
@@ -676,6 +676,12 @@ export abstract class Strategy extends events.EventEmitter {
             }
             /* istanbul ignore next */
             this.router.use(
+                async (req: SessionExpiryRequest, _res, next) => {
+                    if (req.session?.[anonymousAfterExpiry] && !req.session.csrfSecret) {
+                        await req.sessionStore.prepareAnonymousCsrf?.(req.sessionID, req.session)
+                    }
+                    next()
+                },
                 csrfProtection,
                 (error: { code?: string }, req: SessionExpiryRequest, res: Response, next: NextFunction) => {
                     if (error.code === 'EBADCSRFTOKEN' && req.getAuthenticatedSessionExpiry && req.isUnauthenticated()) {

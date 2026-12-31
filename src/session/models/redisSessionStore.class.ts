@@ -1,12 +1,12 @@
+import { createHmac } from 'node:crypto'
 import { SESSION } from '../session.constants'
 import { anonymousAfterExpiry, logoutTokensInitialized, logoutTokensRefreshed, pendingSignInChanged, type RedisSessionMetadata } from './sessionMetadata.interface'
 import { RedisStore } from 'connect-redis'
 import { createClient, RedisClientType } from 'redis'
-import { getPendingSignInSession, getSessionLogoutTokens, SessionStore } from './sessionStore.class'
+import { getPendingSignInSession, getSessionLogoutTokens, hasSerializedUser, SessionStore } from './sessionStore.class'
 import { Router, type Request } from 'express'
 import type { Session, SessionData } from 'express-session'
 import { getLogger, XuiLogger } from '../../common'
-import type { MySessionData } from '../../auth/models/sessionData.interface'
 
 const DEFAULT_TTL_SECONDS = 86400
 type RedisCallback<T = void> = (error?: unknown, data?: T) => void
@@ -22,8 +22,11 @@ function parseSession(record: string | null): SessionData | null {
 class ExpiringRedisStore extends RedisStore {
     private readonly companionPrefix: string
 
-    constructor(private readonly connection: RedisClientType, prefix: string, private readonly slidingTtl: number) {
+    readonly #sessionSecret: string
+
+    constructor(private readonly connection: RedisClientType, prefix: string, private readonly slidingTtl: number, sessionSecret: string) {
         super({ client: connection, prefix, ttl: slidingTtl })
+        this.#sessionSecret = sessionSecret
         this.companionPrefix = `xui:session-companions:${this.prefix}`
     }
 
@@ -58,6 +61,20 @@ class ExpiringRedisStore extends RedisStore {
             })
         })
         return completeRedisOperation(operation, callback)
+    }
+
+    public async prepareAnonymousCsrf(sid: string, session: SessionData): Promise<void> {
+        if (session[anonymousAfterExpiry] === 'new') {
+            // A request crossing the deadline may find an anonymous record created since it loaded.
+            const [, , , anonymousKey] = this.keys(sid)
+            const stored = parseSession(await this.connection.get(anonymousKey))
+            if (stored?.csrfSecret) {
+                session.csrfSecret = stored.csrfSecret
+                return
+            }
+        }
+        // Concurrent initializers must agree before either response saves the anonymous record.
+        session.csrfSecret = createHmac('sha256', this.#sessionSecret).update('xui:anonymous-csrf:').update(sid).digest('base64url')
     }
 
     public override createSession(req: Request, data: SessionData): Session & SessionData {
@@ -153,7 +170,7 @@ class ExpiringRedisStore extends RedisStore {
             }
         }
         const anonymous = session[anonymousAfterExpiry]
-        if (anonymous && !(session as MySessionData).passport?.user && authenticatedExpiry <= now && slidingExpiry > now) {
+        if (anonymous && !hasSerializedUser(session) && authenticatedExpiry <= now && slidingExpiry > now) {
             delete data.passport
             delete data.authenticatedSessionExpiresAt
             const results = await transaction.set(anonymousKey, JSON.stringify(data), {
@@ -228,7 +245,7 @@ export class RedisSessionStore extends SessionStore {
 
         const prefix = options.redisStoreOptions.redisKeyPrefix
         return options.getAuthenticatedSessionExpiry
-            ? new ExpiringRedisStore(this.redisClient, prefix, ttl ?? DEFAULT_TTL_SECONDS)
+            ? new ExpiringRedisStore(this.redisClient, prefix, ttl ?? DEFAULT_TTL_SECONDS, options.secret)
             : new RedisStore({ client: this.redisClient, prefix, ttl })
     }
 

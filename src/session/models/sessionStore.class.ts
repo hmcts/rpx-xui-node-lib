@@ -12,9 +12,15 @@ export function getSessionLogoutTokens(session?: session.SessionData): SessionLo
     return accessToken || refreshToken || idToken ? { accessToken, refreshToken, idToken } : undefined
 }
 
+export function hasSerializedUser(data?: session.SessionData): boolean {
+    const user = (data as MySessionData | undefined)?.passport?.user
+    // Passport also accepts zero as a serialized user ID.
+    return Boolean(user) || user === 0
+}
+
 export function isAuthenticatedSessionExpired(req: SessionExpiryRequest): boolean {
     const session = req.session as MySessionData
-    if (!req.getAuthenticatedSessionExpiry || !session?.passport?.user) {
+    if (!req.getAuthenticatedSessionExpiry || !hasSerializedUser(session)) {
         return false
     }
 

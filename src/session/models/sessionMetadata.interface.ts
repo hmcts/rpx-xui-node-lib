@@ -1,4 +1,5 @@
 import type { Request } from 'express'
+import type { SessionData } from 'express-session'
 
 export interface SessionLogoutTokens {
     accessToken?: string
@@ -13,6 +14,7 @@ export const logoutTokensRefreshed = Symbol('logoutTokensRefreshed')
 
 declare module 'express-session' {
     interface SessionData {
+        csrfSecret?: string
         authenticatedSessionExpiresAt?: number
         expiredSessionLogoutTokens?: SessionLogoutTokens
         pendingSignIn?: { key: string, expiresAt: number }
@@ -38,6 +40,9 @@ export interface SessionMetadata {
 }
 
 export interface SessionExpiryRequest extends Request {
+    sessionStore: Request['sessionStore'] & {
+        prepareAnonymousCsrf?: (sid: string, session: SessionData) => Promise<void>
+    }
     getAuthenticatedSessionExpiry?: NonNullable<SessionMetadata['getAuthenticatedSessionExpiry']>
 }
 
