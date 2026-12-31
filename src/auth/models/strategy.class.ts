@@ -134,8 +134,9 @@ export abstract class Strategy extends events.EventEmitter {
      * @param next NextFunction
      */
     /* istanbul ignore next */
-    public loginHandler = async (req: Request, res: Response, next: NextFunction): Promise<RequestHandler | void> => {
+    public loginHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<RequestHandler | void> => {
         this.logger.log('Base loginHandler Hit')
+        this.preparePendingSignIn(req)
         const reqSession = req.session as MySessionData
         const { promise, state } = this.saveStateInSession(reqSession)
         /* istanbul ignore next */
@@ -339,15 +340,22 @@ export abstract class Strategy extends events.EventEmitter {
         return this.options.sessionKey || `oauth2:${URL.parse(this.options.authorizationURL).hostname}`
     }
 
-    private readonly startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
+    protected preparePendingSignIn(req: SessionExpiryRequest): void {
         const session = req.session as MySessionData
-        if (req.getAuthenticatedSessionExpiry && (session?.passport?.user || session?.expiredSessionLogoutTokens || session?.pendingSignIn)) {
+        if (!req.getAuthenticatedSessionExpiry || session?.[pendingSignInChanged]) {
+            return
+        }
+        if (session?.passport?.user || session?.expiredSessionLogoutTokens || session?.pendingSignIn) {
             session.pendingSignIn = {
                 key: this.getAuthorizationSessionKey(),
                 expiresAt: Date.now() + SESSION.PENDING_SIGN_IN_TTL_MS,
             }
             session[pendingSignInChanged] = true
         }
+    }
+
+    private readonly startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
+        this.preparePendingSignIn(req)
         next()
     }
 

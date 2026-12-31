@@ -12,7 +12,7 @@ import { http, XuiLogger } from '../../../common'
 import { AuthOptions } from '../../models'
 import { MySessionData } from '../../models/sessionData.interface'
 import { createMockPassportRequest } from '../../../common/models/test/passportRequest.mock'
-import type { SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
+import { logoutTokensInitialized, logoutTokensRefreshed, type SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
 
 const mockRequestRequired = {
     authorizationURL: '',
@@ -112,6 +112,30 @@ test('OIDC loginHandler with session', async () => {
 
     await openId.loginHandler(mockRequest, mockResponse, next)
     expect(spy).toHaveBeenCalled()
+})
+
+test('OIDC loginHandler saves pending reauthentication on custom routes', async () => {
+    const openId = new OpenID(createMock<Router>(), createMock<XuiLogger>())
+    jest.spyOn(openId, 'initialiseStrategy').mockResolvedValue()
+    const sessionKey = 'custom-oidc'
+    openId.configure({ ...options, sessionKey, useRoutes: false })
+    jest.spyOn(passport, 'authenticate').mockReturnValue(jest.fn())
+    const deadline = Date.now() + 1000
+    const user = { userinfo: { uid: 'caseworker' } }
+    const save = jest.fn((callback: () => void) => {
+        expect(request.session.pendingSignIn).toEqual({ key: sessionKey, expiresAt: expect.any(Number) })
+        expect(request.session.pendingSignIn!.expiresAt).toBeGreaterThan(deadline)
+        expect(request.session.passport.user).toBe(user)
+        callback()
+    })
+    const request = {
+        getAuthenticatedSessionExpiry: () => deadline,
+        session: { authenticatedSessionExpiresAt: deadline, passport: { user }, save },
+    } as unknown as SessionExpiryRequest
+
+    await openId.loginHandler(request, {} as Response, jest.fn())
+
+    expect(save).toHaveBeenCalledTimes(1)
 })
 
 test('OIDC loginHandler passes single-string login_hint with generated state', async () => {
@@ -864,7 +888,19 @@ describe('OIDC keep-alive at the session deadline', () => {
         expect(refresh).not.toHaveBeenCalled()
         expect(success).not.toHaveBeenCalled()
         expect(request.user).toBeUndefined()
+        expect(request.session[logoutTokensRefreshed]).toBeUndefined()
         expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('marks the logout credentials retained from a session without a deadline for initialization', async () => {
+        delete request.session.authenticatedSessionExpiresAt
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(request.session.authenticatedSessionExpiresAt).toBe(deadline - 1)
+        expect(request.session[logoutTokensInitialized]).toBe(true)
+        expect(request.session[logoutTokensRefreshed]).toBeUndefined()
     })
 
     it('keeps rotated tokens for sign-out and withholds refresh success after the deadline', async () => {
@@ -883,6 +919,7 @@ describe('OIDC keep-alive at the session deadline', () => {
             refreshToken: 'renewed-refresh',
             idToken: 'original-id',
         })
+        expect(request.session[logoutTokensRefreshed]).toBe(true)
         expect(next).toHaveBeenCalledTimes(1)
     })
 
@@ -893,6 +930,7 @@ describe('OIDC keep-alive at the session deadline', () => {
         expect(success).toHaveBeenCalledWith(request, response, next)
         expect(next).not.toHaveBeenCalled()
         expect(request.isRefresh).toBe(true)
+        expect(request.session[logoutTokensRefreshed]).toBe(true)
         expect((request.session as MySessionData).passport.user.tokenset).toMatchObject({
             accessToken: 'renewed-access',
             refreshToken: 'renewed-refresh',

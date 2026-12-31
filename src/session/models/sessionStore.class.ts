@@ -1,6 +1,6 @@
 import { NextFunction, RequestHandler, Response, Router } from 'express'
 import * as events from 'events'
-import type { SessionExpiryRequest, SessionLogoutTokens, SessionMetadata } from './sessionMetadata.interface'
+import { anonymousAfterExpiry, logoutTokensInitialized, type SessionExpiryRequest, type SessionLogoutTokens, type SessionMetadata } from './sessionMetadata.interface'
 import session from 'express-session'
 import { SESSION } from '../session.constants'
 import { getLogger, XuiLogger } from '../../common'
@@ -51,7 +51,8 @@ export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _re
     }
 
     const expiresAt = session.authenticatedSessionExpiresAt
-    const deadline = typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? expiresAt : now
+    const hasDeadline = typeof expiresAt === 'number' && Number.isFinite(expiresAt)
+    const deadline = hasDeadline ? expiresAt : now
     const withinLogoutWindow = now < deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS
     if (!isAuthenticatedSessionExpired(req) && !(session.expiredSessionLogoutTokens && !withinLogoutWindow)) {
         return next()
@@ -72,9 +73,11 @@ export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _re
         }
     }
     Object.assign(session, pending)
+    session[anonymousAfterExpiry] = true
     if (logoutTokens) {
         session.authenticatedSessionExpiresAt = deadline
         session.expiredSessionLogoutTokens = logoutTokens
+        session[logoutTokensInitialized] = !hasDeadline
     }
     next()
 }

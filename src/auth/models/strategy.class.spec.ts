@@ -215,6 +215,10 @@ describe('authenticated session expiry', () => {
             authenticate(req) {
                 const pending = req.session as MySessionData
                 const state = pending[authorizationKey]?.state
+                if (!req.query.state && state) {
+                    this.redirect(`https://idam.test/authorize?state=${state}`)
+                    return
+                }
                 delete pending[authorizationKey]
                 if (!state || state !== req.query.state) {
                     this.fail({ message: 'Invalid authorization request state.' })
@@ -234,8 +238,7 @@ describe('authenticated session expiry', () => {
             secret: 'test-only',
             getAuthenticatedSessionExpiry: getExpiry,
         }))
-        strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (_req, res) => res.sendStatus(204))
-        app.use(strategy.configure({
+        const authOptions = {
             allowRolesRegex: '^caseworker$',
             authorizationURL: 'https://idam.test/login',
             callbackURL: AUTH.ROUTE.OAUTH_CALLBACK,
@@ -251,7 +254,17 @@ describe('authenticated session expiry', () => {
             tokenEndpointAuthMethod: 'client_secret_post',
             tokenURL: 'https://idam.test/token',
             useRoutes: true,
-        }))
+        }
+        const customStrategy = new TestStrategy(getMockLogger())
+        customStrategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (_req, res) => res.sendStatus(204))
+        const customRoutes = Router()
+        customRoutes.use(customStrategy.configure({ ...authOptions, callbackURL: '/custom-auth/callback', useRoutes: false }))
+        customRoutes.get('/login', customStrategy.setCallbackURL, customStrategy.loginHandler)
+        customRoutes.get('/callback', customStrategy.callbackHandler)
+        app.use('/custom-auth', customRoutes)
+
+        strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (_req, res) => res.sendStatus(204))
+        app.use(strategy.configure(authOptions))
         app.get('/test-login', (req, res, next) => strategy.verifyLogin(req, user, next, res))
         app.get('/test-legacy-login', (req, res) => {
             const stored = req.session as MySessionData
@@ -445,6 +458,27 @@ describe('authenticated session expiry', () => {
         const callback = await fetch(callbackUrl, { headers: oldSession })
         expect(callback.status).toBe(204)
         const headers = await csrfHeaders({ cookie: cookieFrom(callback, 'test-session')! })
+        const authenticated = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
+        expect(await authenticated.json()).toEqual({ expiresAt: deadline + 86_400_000 })
+    })
+
+    it('completes reauthentication across the deadline with custom login and callback routes', async () => {
+        const oldSession = await signIn()
+        now.mockReturnValue(deadline - 1)
+        const login = await fetch(`${baseUrl}/custom-auth/login`, { headers: oldSession, redirect: 'manual' })
+        expect(login.status).toBe(302)
+        expect(cookieFrom(login, 'test-session')).toBeUndefined()
+        const state = new URL(login.headers.get('location')!).searchParams.get('state')!
+
+        now.mockReturnValue(deadline)
+        const callbackUrl = new URL('/custom-auth/callback', baseUrl)
+        callbackUrl.searchParams.set('state', state)
+        const callback = await fetch(callbackUrl, { headers: oldSession })
+
+        expect(callback.status).toBe(204)
+        const newSession = { cookie: cookieFrom(callback, 'test-session')! }
+        expect(newSession.cookie).not.toBe(oldSession.cookie)
+        const headers = await csrfHeaders(newSession)
         const authenticated = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
         expect(await authenticated.json()).toEqual({ expiresAt: deadline + 86_400_000 })
     })

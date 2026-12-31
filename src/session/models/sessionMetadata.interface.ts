@@ -7,6 +7,9 @@ export interface SessionLogoutTokens {
 }
 
 export const pendingSignInChanged = Symbol('pendingSignInChanged')
+export const anonymousAfterExpiry = Symbol('anonymousAfterExpiry')
+export const logoutTokensInitialized = Symbol('logoutTokensInitialized')
+export const logoutTokensRefreshed = Symbol('logoutTokensRefreshed')
 
 declare module 'express-session' {
     interface SessionData {
@@ -14,6 +17,9 @@ declare module 'express-session' {
         expiredSessionLogoutTokens?: SessionLogoutTokens
         pendingSignIn?: { key: string, expiresAt: number }
         [pendingSignInChanged]?: boolean
+        [anonymousAfterExpiry]?: true
+        [logoutTokensInitialized]?: boolean
+        [logoutTokensRefreshed]?: boolean
     }
 }
 

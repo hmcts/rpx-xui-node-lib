@@ -1,9 +1,9 @@
 import { RedisSessionStore } from './redisSessionStore.class'
 import { createMock } from '@golevelup/ts-jest';
-import { pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
+import { logoutTokensRefreshed, pendingSignInChanged, RedisSessionMetadata, SessionMetadata } from './sessionMetadata.interface'
 import * as redis from 'redis'
 import { RedisClientType } from 'redis'
-import { Router } from 'express'
+import { Router, type Request } from 'express'
 import session, { Store } from 'express-session'
 import { RedisStore } from 'connect-redis'
 import { SESSION } from '../session.constants'
@@ -228,6 +228,7 @@ describe('getStore()', () => {
             on: jest.fn(),
             set: jest.fn().mockResolvedValue('OK'),
             del: jest.fn().mockResolvedValue(1),
+            pExpireAt: jest.fn().mockResolvedValue(1),
             mGet: jest.fn(),
             multi: jest.fn().mockReturnValue(transaction),
         }
@@ -268,6 +269,7 @@ describe('getStore()', () => {
         const logoutExpiresAt = expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS
         expect(transaction.set).toHaveBeenCalledWith(logoutKey, JSON.stringify(logoutData), {
             expiration: { type: 'PX', value: logoutExpiresAt - 1000 },
+            condition: 'NX',
         })
         expect(transaction.pExpireAt).toHaveBeenCalledWith('test:active', expiresAt)
         expect(transaction.pExpireAt).toHaveBeenCalledWith(logoutKey, logoutExpiresAt)
@@ -285,16 +287,65 @@ describe('getStore()', () => {
         transaction.set.mockClear()
         await store.set('active', sessionData)
         expect(transaction.del).toHaveBeenCalledWith('test:active')
-        expect(transaction.set).toHaveBeenCalledTimes(1)
-        expect(transaction.set).toHaveBeenCalledWith(logoutKey, JSON.stringify(logoutData), {
-            expiration: { type: 'PX', value: SESSION.EXPIRED_LOGOUT_RETENTION_MS },
-        })
+        expect(transaction.set).not.toHaveBeenCalled()
 
         now.mockReturnValue(logoutExpiresAt)
         transaction.set.mockClear()
         await store.set('active', logoutData)
         expect(transaction.set).not.toHaveBeenCalled()
-        expect(transaction.del).toHaveBeenCalledWith(logoutKey)
+        expect(transaction.del).not.toHaveBeenCalledWith(logoutKey)
+    })
+
+    it('persists newly issued CSRF state separately and keeps it after the logout record expires', async () => {
+        const expiresAt = 4000
+        const now = jest.spyOn(Date, 'now').mockReturnValue(expiresAt)
+        const { store, redisClient, transaction } = expiryStore(expiresAt)
+        const cookie = new session.Cookie()
+        const logout = { cookie, authenticatedSessionExpiresAt: expiresAt, expiredSessionLogoutTokens: { idToken: 'stale-id' } }
+        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(logout), null, null])
+        const request = createMock<Request>({ sessionID: 'expired' })
+        const anonymous = Object.assign(store.createSession(request, await store.get('expired')), { csrfSecret: 'new-secret' })
+
+        await store.set('expired', anonymous)
+
+        const anonymousKey = 'xui:session-companions:test:{test:expired}:anonymous'
+        expect(transaction.set).toHaveBeenCalledTimes(1)
+        const [key, data] = transaction.set.mock.calls[0]
+        expect(key).toBe(anonymousKey)
+        expect(JSON.parse(data)).toEqual({ cookie: JSON.parse(JSON.stringify(cookie)), csrfSecret: 'new-secret' })
+
+        now.mockReturnValue(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
+        redisClient.mGet.mockResolvedValueOnce([null, null, null, data])
+        const restored = store.createSession(request, await store.get('expired'))
+        expect(restored).toMatchObject({ csrfSecret: 'new-secret' })
+        await store.touch('expired', restored)
+        expect(redisClient.pExpireAt).toHaveBeenCalledWith(anonymousKey, Date.now() + 3600_000)
+    })
+
+    it('updates retained tokens for a late refresh and ignores a later save of the old snapshot', async () => {
+        const expiresAt = 4000
+        jest.spyOn(Date, 'now').mockReturnValue(expiresAt)
+        const { store, redisClient, transaction } = expiryStore(expiresAt)
+        const oldRecord = {
+            cookie: new session.Cookie(),
+            authenticatedSessionExpiresAt: expiresAt,
+            expiredSessionLogoutTokens: { refreshToken: 'old-refresh' },
+        }
+        redisClient.mGet.mockResolvedValueOnce([null, JSON.stringify(oldRecord), null, null])
+        const request = createMock<Request>({ sessionID: 'rotated' })
+        const stale = Object.assign(store.createSession(request, await store.get('rotated')), { csrfSecret: 'new-secret' })
+        const rotated = { ...oldRecord, expiredSessionLogoutTokens: { refreshToken: 'new-refresh' } }
+
+        await store.set('rotated', { ...rotated, [logoutTokensRefreshed]: true })
+        await store.set('rotated', stale)
+
+        const logoutKey = 'xui:session-companions:test:{test:rotated}:logout'
+        const logoutWrites = transaction.set.mock.calls.filter(([key]) => key === logoutKey)
+        expect(logoutWrites).toEqual([[logoutKey, JSON.stringify(rotated), {
+            expiration: { type: 'PX', value: SESSION.EXPIRED_LOGOUT_RETENTION_MS },
+            condition: 'XX',
+        }]])
+        expect(transaction.del).not.toHaveBeenCalledWith(logoutKey)
     })
 
     it('keeps the sliding Redis timeout when it ends before the authentication deadline', async () => {
@@ -352,7 +403,9 @@ describe('getStore()', () => {
         expect(await store.get('reauth')).toEqual(JSON.parse(JSON.stringify(pendingData)))
 
         await store.destroy('reauth')
-        expect(redisClient.del).toHaveBeenCalledWith(['test:reauth', 'xui:session-companions:test:{test:reauth}:logout', pendingKey])
+        expect(redisClient.del).toHaveBeenCalledWith([
+            'test:reauth', 'xui:session-companions:test:{test:reauth}:logout', pendingKey, 'xui:session-companions:test:{test:reauth}:anonymous',
+        ])
     })
 
     it('should log and emit redis client errors when connect rejects.', async () => {

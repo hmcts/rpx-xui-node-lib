@@ -20,7 +20,7 @@ import { AuthOptions } from '../../models'
 import { VERIFY_ERROR_MESSAGE_NO_ACCESS_ROLES } from '../../messaging.constants'
 import { getLogger, XuiLogger } from '../../../common'
 import { MySessionData } from '../../models/sessionData.interface'
-import type { SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
+import { logoutTokensRefreshed, type SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
 import { enforceAuthenticatedSessionExpiry, isAuthenticatedSessionExpired } from '../../../session/models/sessionStore.class'
 
 const AUTH_ROUTES_WITHOUT_REFRESH = new Set([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])
@@ -137,6 +137,7 @@ export class OpenID extends AuthStrategy {
                     refreshToken: refreshedTokens.refreshToken ?? userDetails.tokenset.refreshToken,
                     idToken: refreshedTokens.idToken ?? userDetails.tokenset.idToken,
                 }
+                reqsession[logoutTokensRefreshed] = Boolean(tokenSet)
                 if (isAuthenticatedSessionExpired(req)) {
                     reqsession.expiredSessionLogoutTokens = tokens
                     return enforceAuthenticatedSessionExpiry(req, res, next)
@@ -272,8 +273,9 @@ export class OpenID extends AuthStrategy {
      * @param next NextFunction
      */
     /* istanbul ignore next */
-    public loginHandler = async (req: Request, res: Response, next: NextFunction): Promise<RequestHandler> => {
+    public loginHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<RequestHandler> => {
         this.logger.log('OIDC loginHandler Hit')
+        this.preparePendingSignIn(req)
 
         const nonce = generators.nonce()
         const state = generators.state()
