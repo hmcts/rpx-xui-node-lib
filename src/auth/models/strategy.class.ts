@@ -334,7 +334,7 @@ export abstract class Strategy extends events.EventEmitter {
         next()
     }
 
-    private startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
+    private readonly startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
         const session = req.session as MySessionData
         if (!req.getAuthenticatedSessionExpiry || !(session?.passport?.user || session?.expiredSessionLogoutTokens)) {
             return next()
