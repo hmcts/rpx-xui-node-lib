@@ -822,6 +822,37 @@ describe('OIDC keep-alive at the session deadline', () => {
         strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, success)
     })
 
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT])('skips token checks on %s when session expiry is enabled', async (path) => {
+        Object.assign(request, { path })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(introspect).not.toHaveBeenCalled()
+        expect(refresh).not.toHaveBeenCalled()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT])('refreshes on %s when session expiry is disabled', async (path) => {
+        Object.assign(request, { path, getAuthenticatedSessionExpiry: undefined })
+        const response = {} as Response
+
+        await strategy.keepAliveHandler(request, response, next)
+
+        expect(refresh).toHaveBeenCalledWith('original-refresh')
+        expect(success).toHaveBeenCalledWith(request, response, next)
+    })
+
+    it('continues without refreshing an active access token', async () => {
+        introspect.mockResolvedValueOnce({ active: true, exp: deadline / 1000 + 60 })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(introspect).toHaveBeenCalledWith('original-access')
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
     it('skips refresh when introspection completes after the deadline', async () => {
         introspect.mockImplementationOnce(async () => {
             now.mockReturnValue(deadline)
@@ -860,6 +891,7 @@ describe('OIDC keep-alive at the session deadline', () => {
         await strategy.keepAliveHandler(request, response, next)
 
         expect(success).toHaveBeenCalledWith(request, response, next)
+        expect(next).not.toHaveBeenCalled()
         expect(request.isRefresh).toBe(true)
         expect((request.session as MySessionData).passport.user.tokenset).toMatchObject({
             accessToken: 'renewed-access',

@@ -89,69 +89,74 @@ export class OpenID extends AuthStrategy {
     public keepAliveHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<void> => {
         const reqsession = req.session as MySessionData
 
-        if (!reqsession?.passport?.user) {
+        if (
+            !reqsession?.passport?.user ||
+            (req.getAuthenticatedSessionExpiry && (req.path === AUTH.ROUTE.LOGIN || req.path === AUTH.ROUTE.LOGOUT))
+        ) {
             return next()
         }
-        if (req.getAuthenticatedSessionExpiry && (req.path === AUTH.ROUTE.LOGIN || req.path === AUTH.ROUTE.LOGOUT)) {
-            return next()
+
+        if (!req.isAuthenticated() || !this.getClient()) {
+            next()
+            return
         }
 
-        if (req.isAuthenticated() && this.getClient()) {
-            const userDetails = reqsession.passport.user
-            const currentAccessToken = userDetails.tokenset.accessToken
-            const client = this.getClient()
-            const canIntrospect = Boolean(client?.issuer?.metadata?.introspection_endpoint)
+        const userDetails = reqsession.passport.user
+        const currentAccessToken = userDetails.tokenset.accessToken
+        const client = this.getClient()
+        const canIntrospect = Boolean(client?.issuer?.metadata?.introspection_endpoint)
+        if (!currentAccessToken) {
+            next()
+            return
+        }
 
-            if (currentAccessToken) {
-                try {
-                    let tokenExpiredOrInvalid = this.isTokenExpired(currentAccessToken)
+        try {
+            let tokenExpiredOrInvalid = this.isTokenExpired(currentAccessToken)
 
-                    if (canIntrospect) {
-                        const now = Math.floor(Date.now() / 1000)
-                        const introspection = await client?.introspect(currentAccessToken)
-                        if (isAuthenticatedSessionExpired(req)) {
-                            return enforceAuthenticatedSessionExpiry(req, res, next)
-                        }
-                        tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
-                    }
-
-                    if (tokenExpiredOrInvalid) {
-                        this.logger.log('token expired or inactive')
-
-                        const tokenSet: TokenSet | undefined = await client?.refresh(
-                            reqsession.passport.user.tokenset.refreshToken,
-                        )
-
-                        const refreshedTokens = this.convertTokenSet(tokenSet)
-                        const tokens = {
-                            ...refreshedTokens,
-                            refreshToken: refreshedTokens.refreshToken ?? userDetails.tokenset.refreshToken,
-                            idToken: refreshedTokens.idToken ?? userDetails.tokenset.idToken,
-                        }
-                        if (isAuthenticatedSessionExpired(req)) {
-                            reqsession.expiredSessionLogoutTokens = tokens
-                            return enforceAuthenticatedSessionExpiry(req, res, next)
-                        }
-
-                        reqsession.passport.user.tokenset = tokens
-
-                        if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
-                            this.logger.log(`refresh: no listener count: ${AUTH.EVENT.AUTHENTICATE_SUCCESS}`)
-                            return next()
-                        } else {
-                            req.isRefresh = true
-                            this.emit(AUTH.EVENT.AUTHENTICATE_SUCCESS, req, res, next)
-                            return
-                        }
-                    }
-                } catch (e) {
-                    if (isAuthenticatedSessionExpired(req)) {
-                        return enforceAuthenticatedSessionExpiry(req, res, next)
-                    }
-                    this.logger.error('refresh error => ', e)
-                    return next(e)
+            if (canIntrospect) {
+                const now = Math.floor(Date.now() / 1000)
+                const introspection = await client?.introspect(currentAccessToken)
+                if (isAuthenticatedSessionExpired(req)) {
+                    return enforceAuthenticatedSessionExpiry(req, res, next)
                 }
+                tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
             }
+
+            if (tokenExpiredOrInvalid) {
+                this.logger.log('token expired or inactive')
+
+                const tokenSet: TokenSet | undefined = await client?.refresh(
+                    reqsession.passport.user.tokenset.refreshToken,
+                )
+
+                const refreshedTokens = this.convertTokenSet(tokenSet)
+                const tokens = {
+                    ...refreshedTokens,
+                    refreshToken: refreshedTokens.refreshToken ?? userDetails.tokenset.refreshToken,
+                    idToken: refreshedTokens.idToken ?? userDetails.tokenset.idToken,
+                }
+                if (isAuthenticatedSessionExpired(req)) {
+                    reqsession.expiredSessionLogoutTokens = tokens
+                    return enforceAuthenticatedSessionExpiry(req, res, next)
+                }
+
+                reqsession.passport.user.tokenset = tokens
+
+                if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
+                    this.logger.log(`refresh: no listener count: ${AUTH.EVENT.AUTHENTICATE_SUCCESS}`)
+                    return next()
+                }
+
+                req.isRefresh = true
+                this.emit(AUTH.EVENT.AUTHENTICATE_SUCCESS, req, res, next)
+                return
+            }
+        } catch (e) {
+            if (isAuthenticatedSessionExpired(req)) {
+                return enforceAuthenticatedSessionExpiry(req, res, next)
+            }
+            this.logger.error('refresh error => ', e)
+            return next(e)
         }
         next()
     }
