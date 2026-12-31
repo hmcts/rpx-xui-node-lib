@@ -12,6 +12,7 @@ import { http, XuiLogger } from '../../../common'
 import { AuthOptions } from '../../models'
 import { MySessionData } from '../../models/sessionData.interface'
 import { createMockPassportRequest } from '../../../common/models/test/passportRequest.mock'
+import { logoutTokensInitialized, logoutTokensRefreshed, type SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
 
 const mockRequestRequired = {
     authorizationURL: '',
@@ -113,6 +114,30 @@ test('OIDC loginHandler with session', async () => {
     expect(spy).toHaveBeenCalled()
 })
 
+test('OIDC loginHandler saves pending reauthentication on custom routes', async () => {
+    const openId = new OpenID(createMock<Router>(), createMock<XuiLogger>())
+    jest.spyOn(openId, 'initialiseStrategy').mockResolvedValue()
+    const sessionKey = 'custom-oidc'
+    openId.configure({ ...options, sessionKey, useRoutes: false })
+    jest.spyOn(passport, 'authenticate').mockReturnValue(jest.fn())
+    const deadline = Date.now() + 1000
+    const user = { userinfo: { uid: 'caseworker' } }
+    const save = jest.fn((callback: () => void) => {
+        expect(request.session.pendingSignIn).toEqual({ key: sessionKey, expiresAt: expect.any(Number) })
+        expect(request.session.pendingSignIn!.expiresAt).toBeGreaterThan(deadline)
+        expect(request.session.passport.user).toBe(user)
+        callback()
+    })
+    const request = {
+        getAuthenticatedSessionExpiry: () => deadline,
+        session: { authenticatedSessionExpiresAt: deadline, passport: { user }, save },
+    } as unknown as SessionExpiryRequest
+
+    await openId.loginHandler(request, {} as Response, jest.fn())
+
+    expect(save).toHaveBeenCalledTimes(1)
+})
+
 test('OIDC loginHandler passes single-string login_hint with generated state', async () => {
     const mockRouter = createMock<Router>()
     const logger = {
@@ -181,13 +206,15 @@ test('OIDC loginHandler ignores non-string login_hint values', async () => {
 })
 
 test('OIDC jwTokenExpired', () => {
-    let jwtData = { exp: new Date('Jun 04, 2020').getTime() / 1000 }
-    let isTokenExpired = oidc.jwTokenExpired(jwtData)
-    expect(isTokenExpired).toBeTruthy()
-
-    jwtData = { exp: new Date().getTime() / 1000 }
-    isTokenExpired = oidc.jwTokenExpired(jwtData)
-    expect(isTokenExpired).toBeFalsy()
+    const now = Date.UTC(2026, 0, 1)
+    jest.useFakeTimers({ now })
+    try {
+        const nowSeconds = now / 1000
+        expect(oidc.jwTokenExpired({ exp: nowSeconds - 1 })).toBe(true)
+        expect(oidc.jwTokenExpired({ exp: nowSeconds })).toBe(false)
+    } finally {
+        jest.useRealTimers()
+    }
 })
 
 test('OIDC configure initializePassport', () => {
@@ -785,6 +812,147 @@ xtest('keepAliveHandler session and isAuthenticated uses introspection for refre
     spyListenerCount.mockRestore()
 
     oidc.removeAllListeners()
+})
+
+describe('OIDC keep-alive at the session deadline', () => {
+    const deadline = 10_000
+    let strategy: OpenID
+    let request: SessionExpiryRequest
+    let now: jest.SpyInstance<number>
+    let introspect: jest.Mock
+    let refresh: jest.Mock
+    let success: jest.Mock
+    let next: jest.Mock
+
+    beforeEach(() => {
+        now = jest.spyOn(Date, 'now').mockReturnValue(deadline - 1)
+        strategy = new OpenID(Router(), { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() })
+        jest.spyOn(strategy, 'isTokenExpired').mockReturnValue(false)
+        introspect = jest.fn().mockResolvedValue({ active: false })
+        refresh = jest.fn().mockResolvedValue(new TokenSet({ access_token: 'renewed-access', refresh_token: 'renewed-refresh' }))
+        const client = {
+            issuer: { metadata: { introspection_endpoint: 'https://idam.test/introspect' } },
+            introspect,
+            refresh,
+        } as unknown as Client
+        jest.spyOn(strategy, 'getClient').mockReturnValue(client)
+        const user = { tokenset: { accessToken: 'original-access', refreshToken: 'original-refresh', idToken: 'original-id' } }
+        request = {
+            getAuthenticatedSessionExpiry: () => deadline,
+            isAuthenticated: () => true,
+            session: { authenticatedSessionExpiresAt: deadline, passport: { user } },
+            user,
+        } as unknown as SessionExpiryRequest
+        success = jest.fn()
+        next = jest.fn()
+        strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, success)
+    })
+
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])('skips token checks on %s when session expiry is enabled', async (path) => {
+        Object.assign(request, { path })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(introspect).not.toHaveBeenCalled()
+        expect(refresh).not.toHaveBeenCalled()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])('refreshes on %s when session expiry is disabled', async (path) => {
+        Object.assign(request, { path, getAuthenticatedSessionExpiry: undefined })
+        const response = {} as Response
+
+        await strategy.keepAliveHandler(request, response, next)
+
+        expect(refresh).toHaveBeenCalledWith('original-refresh')
+        expect(success).toHaveBeenCalledWith(request, response, next)
+    })
+
+    it('continues without refreshing an active access token', async () => {
+        introspect.mockResolvedValueOnce({ active: true, exp: deadline / 1000 + 60 })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(introspect).toHaveBeenCalledWith('original-access')
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('skips refresh when introspection completes after the deadline', async () => {
+        introspect.mockImplementationOnce(async () => {
+            now.mockReturnValue(deadline)
+            return { active: false }
+        })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(request.user).toBeUndefined()
+        expect(request.session[logoutTokensRefreshed]).toBeUndefined()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('skips refresh without introspection when the session has expired before keep-alive', async () => {
+        jest.spyOn(strategy, 'getClient').mockReturnValue({ issuer: { metadata: {} }, refresh } as unknown as Client)
+        jest.spyOn(strategy, 'isTokenExpired').mockReturnValue(true)
+        now.mockReturnValue(deadline)
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(request.user).toBeUndefined()
+        expect(request.session.expiredSessionLogoutTokens?.refreshToken).toBe('original-refresh')
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('marks the logout credentials retained from a session without a deadline for initialization', async () => {
+        delete request.session.authenticatedSessionExpiresAt
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(request.session.authenticatedSessionExpiresAt).toBe(deadline - 1)
+        expect(request.session[logoutTokensInitialized]).toBe(true)
+        expect(request.session[logoutTokensRefreshed]).toBeUndefined()
+    })
+
+    it('keeps rotated tokens for sign-out and withholds refresh success after the deadline', async () => {
+        refresh.mockImplementationOnce(async () => {
+            now.mockReturnValue(deadline)
+            return new TokenSet({ access_token: 'renewed-access', refresh_token: 'renewed-refresh' })
+        })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(success).not.toHaveBeenCalled()
+        expect((request.session as MySessionData).passport).toBeUndefined()
+        expect(request.user).toBeUndefined()
+        expect(request.session.expiredSessionLogoutTokens).toEqual({
+            accessToken: 'renewed-access',
+            refreshToken: 'renewed-refresh',
+            idToken: 'original-id',
+        })
+        expect(request.session[logoutTokensRefreshed]).toBe(true)
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('publishes the refreshed credentials before the deadline', async () => {
+        const response = {} as Response
+        await strategy.keepAliveHandler(request, response, next)
+
+        expect(success).toHaveBeenCalledWith(request, response, next)
+        expect(next).not.toHaveBeenCalled()
+        expect(request.isRefresh).toBe(true)
+        expect(request.session[logoutTokensRefreshed]).toBe(true)
+        expect((request.session as MySessionData).passport.user.tokenset).toMatchObject({
+            accessToken: 'renewed-access',
+            refreshToken: 'renewed-refresh',
+            idToken: 'original-id',
+        })
+    })
 })
 
 xtest('getUrlFromOptions', () => {

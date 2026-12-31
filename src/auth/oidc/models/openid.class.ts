@@ -20,6 +20,10 @@ import { AuthOptions } from '../../models'
 import { VERIFY_ERROR_MESSAGE_NO_ACCESS_ROLES } from '../../messaging.constants'
 import { getLogger, XuiLogger } from '../../../common'
 import { MySessionData } from '../../models/sessionData.interface'
+import { logoutTokensRefreshed, type SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
+import { enforceAuthenticatedSessionExpiry, isAuthenticatedSessionExpired } from '../../../session/models/sessionStore.class'
+
+const AUTH_ROUTES_WITHOUT_REFRESH = new Set([AUTH.ROUTE.LOGIN, AUTH.ROUTE.LOGOUT, AUTH.ROUTE.OAUTH_CALLBACK])
 
 export class OpenID extends AuthStrategy {
     protected issuer: Issuer<Client> | undefined
@@ -84,52 +88,78 @@ export class OpenID extends AuthStrategy {
     // TODO: this.client should be passed in
     // This function is hard to mock, come back to once we've mocked out easier prod code.
     /* istanbul ignore next */
-    public keepAliveHandler = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    public keepAliveHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<void> => {
         const reqsession = req.session as MySessionData
 
-        if (!reqsession?.passport?.user) {
+        if (
+            !reqsession?.passport?.user ||
+            (req.getAuthenticatedSessionExpiry && AUTH_ROUTES_WITHOUT_REFRESH.has(req.path))
+        ) {
             return next()
         }
 
-        if (req.isAuthenticated() && this.getClient()) {
-            const userDetails = reqsession.passport.user
-            const currentAccessToken = userDetails.tokenset.accessToken
-            const client = this.getClient()
-            const canIntrospect = Boolean(client?.issuer?.metadata?.introspection_endpoint)
+        if (!req.isAuthenticated() || !this.getClient()) {
+            next()
+            return
+        }
 
-            if (currentAccessToken) {
-                try {
-                    let tokenExpiredOrInvalid = this.isTokenExpired(currentAccessToken)
+        const userDetails = reqsession.passport.user
+        const currentAccessToken = userDetails.tokenset.accessToken
+        const client = this.getClient()
+        const canIntrospect = Boolean(client?.issuer?.metadata?.introspection_endpoint)
+        if (!currentAccessToken) {
+            next()
+            return
+        }
 
-                    if (canIntrospect) {
-                        const now = Math.floor(Date.now() / 1000)
-                        const introspection = await client?.introspect(currentAccessToken)
-                        tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
-                    }
+        try {
+            let tokenExpiredOrInvalid = this.isTokenExpired(currentAccessToken)
 
-                    if (tokenExpiredOrInvalid) {
-                        this.logger.log('token expired or inactive')
-
-                        const tokenSet: TokenSet | undefined = await client?.refresh(
-                            reqsession.passport.user.tokenset.refreshToken,
-                        )
-
-                        reqsession.passport.user.tokenset = this.convertTokenSet(tokenSet)
-
-                        if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
-                            this.logger.log(`refresh: no listener count: ${AUTH.EVENT.AUTHENTICATE_SUCCESS}`)
-                            return next()
-                        } else {
-                            req.isRefresh = true
-                            this.emit(AUTH.EVENT.AUTHENTICATE_SUCCESS, req, res, next)
-                            return
-                        }
-                    }
-                } catch (e) {
-                    this.logger.error('refresh error => ', e)
-                    next(e)
-                }
+            if (canIntrospect) {
+                const now = Math.floor(Date.now() / 1000)
+                const introspection = await client?.introspect(currentAccessToken)
+                tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
             }
+            if (isAuthenticatedSessionExpired(req)) {
+                return enforceAuthenticatedSessionExpiry(req, res, next)
+            }
+
+            if (tokenExpiredOrInvalid) {
+                this.logger.log('token expired or inactive')
+
+                const tokenSet: TokenSet | undefined = await client?.refresh(
+                    reqsession.passport.user.tokenset.refreshToken,
+                )
+
+                const refreshedTokens = this.convertTokenSet(tokenSet)
+                const tokens = {
+                    ...refreshedTokens,
+                    refreshToken: refreshedTokens.refreshToken ?? userDetails.tokenset.refreshToken,
+                    idToken: refreshedTokens.idToken ?? userDetails.tokenset.idToken,
+                }
+                reqsession[logoutTokensRefreshed] = Boolean(tokenSet)
+                if (isAuthenticatedSessionExpired(req)) {
+                    reqsession.expiredSessionLogoutTokens = tokens
+                    return enforceAuthenticatedSessionExpiry(req, res, next)
+                }
+
+                reqsession.passport.user.tokenset = tokens
+
+                if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
+                    this.logger.log(`refresh: no listener count: ${AUTH.EVENT.AUTHENTICATE_SUCCESS}`)
+                    return next()
+                }
+
+                req.isRefresh = true
+                this.emit(AUTH.EVENT.AUTHENTICATE_SUCCESS, req, res, next)
+                return
+            }
+        } catch (e) {
+            if (isAuthenticatedSessionExpired(req)) {
+                return enforceAuthenticatedSessionExpiry(req, res, next)
+            }
+            this.logger.error('refresh error => ', e)
+            return next(e)
         }
         next()
     }
@@ -230,6 +260,12 @@ export class OpenID extends AuthStrategy {
         return this.client
     }
 
+    protected getAuthorizationSessionKey(): string {
+        const discoveredIssuer = this.client?.issuer.issuer
+        const issuer = typeof discoveredIssuer === 'string' ? discoveredIssuer : this.options.issuerURL
+        return this.options.sessionKey || `oidc:${new URL(issuer).hostname}`
+    }
+
     /**
      * The login route handler, will attempt to setup security state and nonce param and redirect user if not authenticated
      * @param req Request
@@ -237,8 +273,9 @@ export class OpenID extends AuthStrategy {
      * @param next NextFunction
      */
     /* istanbul ignore next */
-    public loginHandler = async (req: Request, res: Response, next: NextFunction): Promise<RequestHandler> => {
+    public loginHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<RequestHandler> => {
         this.logger.log('OIDC loginHandler Hit')
+        this.preparePendingSignIn(req)
 
         const nonce = generators.nonce()
         const state = generators.state()

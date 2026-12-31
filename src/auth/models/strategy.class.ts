@@ -1,4 +1,5 @@
 import * as events from 'events'
+import type { AxiosError } from 'axios'
 import { CookieOptions, NextFunction, Request, RequestHandler, Response, Router } from 'express'
 import passport, { LogOutOptions } from 'passport'
 import { AUTH } from '../auth.constants'
@@ -10,6 +11,26 @@ import { generators } from 'openid-client'
 import csrf from '@dr.pogodin/csurf'
 import { MySessionData } from './sessionData.interface'
 import { jwtDecode } from 'jwt-decode'
+import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens, hasSerializedUser, isAuthenticatedSessionExpired } from '../../session/models/sessionStore.class'
+import { anonymousAfterExpiry, pendingSignInChanged, type SessionExpiryRequest, type SessionLogoutTokens } from '../../session/models/sessionMetadata.interface'
+import { SESSION } from '../../session/session.constants'
+
+function calculateSignInDeadline(req?: SessionExpiryRequest): number | undefined {
+    if (!req?.getAuthenticatedSessionExpiry) {
+        return undefined
+    }
+    const signedInAt = Date.now()
+    let expiresAt: number
+    try {
+        expiresAt = req.getAuthenticatedSessionExpiry(signedInAt)
+    } catch (error) {
+        throw error instanceof Error ? error : new Error('Could not calculate authenticated session expiry')
+    }
+    if (!Number.isFinite(expiresAt) || expiresAt <= signedInAt) {
+        throw new Error('Invalid authenticated session expiry')
+    }
+    return expiresAt
+}
 
 export abstract class Strategy extends events.EventEmitter {
     protected static readonly REDACTED_LOG_VALUE = '[REDACTED]'
@@ -131,8 +152,9 @@ export abstract class Strategy extends events.EventEmitter {
      * @param next NextFunction
      */
     /* istanbul ignore next */
-    public loginHandler = async (req: Request, res: Response, next: NextFunction): Promise<RequestHandler | void> => {
+    public loginHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<RequestHandler | void> => {
         this.logger.log('Base loginHandler Hit')
+        this.preparePendingSignIn(req)
         const reqSession = req.session as MySessionData
         const { promise, state } = this.saveStateInSession(reqSession)
         /* istanbul ignore next */
@@ -218,26 +240,44 @@ export abstract class Strategy extends events.EventEmitter {
         next()
     }
 
-    /* istanbul ignore next */
-    public logout = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-        const reqSession = req.session as MySessionData
+    private async revokeLogoutTokens(req: SessionExpiryRequest, tokens: SessionLogoutTokens): Promise<boolean> {
+        const auth = this.getAuthorization(this.options.clientID, this.options.clientSecret)
+        let revoked = true
+        for (const token of [tokens.accessToken, tokens.refreshToken]) {
+            if (!token) {
+                continue
+            }
+            try {
+                await http.delete(this.urlFromToken(this.options.logoutURL, token), { headers: { Authorization: auth } })
+            } catch (error) {
+                if (!req.getAuthenticatedSessionExpiry && !req.session.expiredSessionLogoutTokens) {
+                    throw error
+                }
+                // IdAM can also reject the caller's credentials. A status code alone does not establish revocation.
+                const response = (error as AxiosError<{ error?: string }> | undefined)?.response
+                if (!response || ![400, 401, 403].includes(response.status) || response.data?.error !== 'invalid_token') {
+                    revoked = false
+                }
+            }
+        }
+        return revoked
+    }
 
+    /* istanbul ignore next */
+    public logout = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<void> => {
         try {
             this.logger.log('logout start')
-            const { accessToken, refreshToken, idToken } = reqSession?.passport.user.tokenset || null
-
-            const auth = this.getAuthorization(this.options.clientID, this.options.clientSecret)
-
-            await http.delete(this.urlFromToken(this.options.logoutURL, accessToken), {
-                headers: {
-                    Authorization: auth,
-                },
-            })
-            await http.delete(this.urlFromToken(this.options.logoutURL, refreshToken), {
-                headers: {
-                    Authorization: auth,
-                },
-            })
+            const tokens = getSessionLogoutTokens(req.session)
+            if (!tokens) {
+                res.status(401).redirect(AUTH.ROUTE.DEFAULT_REDIRECT)
+                return
+            }
+            const revoked = await this.revokeLogoutTokens(req, tokens)
+            if (!revoked) {
+                this.logger.warn('IdAM token revocation failed during sign-out')
+                res.status(502).send({ message: 'Unable to complete sign-out. Please try again.' })
+                return
+            }
 
             //passport provides this method on request object
             req.logout({ keepSessionInfo: false }, async (err) => {
@@ -255,7 +295,7 @@ export abstract class Strategy extends events.EventEmitter {
                     protocol: req.protocol,
                     host: req.get('host'),
                 })
-                const finalSSOLogoutUrl = this.getSSOLogoutUrl(redirectUrl, idToken)
+                const finalSSOLogoutUrl = this.getSSOLogoutUrl(redirectUrl, tokens.idToken)
 
                 const redirect = finalSSOLogoutUrl ? finalSSOLogoutUrl : AUTH.ROUTE.LOGIN
 
@@ -321,7 +361,30 @@ export abstract class Strategy extends events.EventEmitter {
     }
 
     /* istanbul ignore next */
-    public keepAliveHandler = (_req: Request, _res: Response, next: NextFunction): void => {
+    public keepAliveHandler = (_req: Request, _res: Response, next: NextFunction): void | Promise<void> => {
+        next()
+    }
+
+    protected getAuthorizationSessionKey(): string {
+        return this.options.sessionKey || `oauth2:${URL.parse(this.options.authorizationURL).hostname}`
+    }
+
+    protected preparePendingSignIn(req: SessionExpiryRequest): void {
+        const session = req.session as MySessionData
+        if (!req.getAuthenticatedSessionExpiry || session?.[pendingSignInChanged]) {
+            return
+        }
+        if (hasSerializedUser(session) || session?.expiredSessionLogoutTokens || session?.pendingSignIn) {
+            session.pendingSignIn = {
+                key: this.getAuthorizationSessionKey(),
+                expiresAt: Date.now() + SESSION.PENDING_SIGN_IN_TTL_MS,
+            }
+            session[pendingSignInChanged] = true
+        }
+    }
+
+    private readonly startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
+        this.preparePendingSignIn(req)
         next()
     }
 
@@ -346,7 +409,7 @@ export abstract class Strategy extends events.EventEmitter {
         if (options.useRoutes) {
             this.router.get(AUTH.ROUTE.DEFAULT_AUTH_ROUTE, this.authRouteHandler)
             this.router.get(AUTH.ROUTE.KEEPALIVE_ROUTE, this.authRouteHandler)
-            this.router.get(AUTH.ROUTE.LOGIN, this.setCallbackURL, this.loginHandler)
+            this.router.get(AUTH.ROUTE.LOGIN, this.startSignIn, this.setCallbackURL, this.loginHandler)
             this.router.get(AUTH.ROUTE.OAUTH_CALLBACK, this.callbackHandler)
             this.router.get(AUTH.ROUTE.LOGOUT, this.logout)
         }
@@ -369,6 +432,7 @@ export abstract class Strategy extends events.EventEmitter {
             res.redirect(AUTH.ROUTE.EXPIRED_LOGIN_LINK)
             return
         }
+        reqSession[pendingSignInChanged] = Boolean(reqSession.pendingSignIn)
         if (this.options.sessionKey) {
             const sessionKey = this.options.sessionKey
             this.logger.log(`sessionKey: ${sessionKey}`)
@@ -464,11 +528,11 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public authenticate = (
-        req: Request,
+        req: SessionExpiryRequest,
         _res: Response,
         next: NextFunction,
     ): void | Response<any, Record<string, any>> => {
-        if (req.isUnauthenticated() || !req?.session?.passport?.user?.userinfo) {
+        if (req.isUnauthenticated() || !req?.session?.passport?.user?.userinfo || isAuthenticatedSessionExpired(req)) {
             this.logger.log('unauthenticated')
             return _res.status(401).send({ message: 'Unauthorized' })
         }
@@ -531,25 +595,66 @@ export abstract class Strategy extends events.EventEmitter {
         }
     }
 
-    /* istanbul ignore next */
-    public verifyLogin = (req: Request, user: any, next: NextFunction, res: Response): void => {
-        req.logIn(user, (err) => {
-            const roles = user.userinfo.roles
-            if (err) {
-                this.logger.error('verifyLogin error', err)
-                return next(err)
-            }
-            const allowRolesRegex = this.options.allowRolesRegex
-            if (allowRolesRegex && !arrayPatternMatch(roles, allowRolesRegex)) {
-                this.logger.info(JSON.stringify(user.userInfo))
-                this.logger.error(
-                    `User has no application access, as they do not have a role that matches ${allowRolesRegex}.`,
-                )
-                this.emit(AUTH.EVENT.AUTHENTICATE_ACCESS_DENIED, req, res, next, {
-                    allowRolesRegex,
-                    roles,
-                    userinfo: user.userinfo,
+    private async establishSignIn(req: SessionExpiryRequest, user: Express.User): Promise<void> {
+        const previousSession = req.session
+        const previousUser = req.user
+        const store = req.sessionStore as Request['sessionStore'] & { generate(request: Request): void }
+        const deadline = calculateSignInDeadline(req)
+        // Keep the previous session available until Passport has saved the replacement.
+        store.generate(req)
+
+        try {
+            if (deadline !== undefined) {
+                // Passport regenerates this temporary session before calling the application's serializer.
+                const regenerate = req.session.regenerate.bind(req.session)
+                req.session.regenerate = done => regenerate(error => {
+                    if (!error) {
+                        req.session.authenticatedSessionExpiresAt = deadline
+                    }
+                    done(error)
                 })
+            }
+            await new Promise<void>((resolve, reject) => req.logIn(user, error => error ? reject(error) : resolve()))
+            if (deadline !== undefined && Date.now() >= deadline) {
+                throw new Error('Authenticated session expired during sign-in')
+            }
+            await new Promise<void>((resolve, reject) => store.destroy(previousSession.id, error => error ? reject(error) : resolve()))
+        } catch (error) {
+            const failedSessionId = req.sessionID
+            req.session = previousSession
+            req.sessionID = previousSession.id
+            req.user = previousUser
+            await new Promise<void>(resolve => store.destroy(failedSessionId, () => resolve()))
+            throw error
+        }
+    }
+
+    private reportAccessDenied(req: Request, res: Response, next: NextFunction, user: any, roles: string[]): void {
+        const allowRolesRegex = this.options.allowRolesRegex
+        this.logger.info(JSON.stringify(user.userInfo))
+        this.logger.error(`User has no application access, as they do not have a role that matches ${allowRolesRegex}.`)
+        this.emit(AUTH.EVENT.AUTHENTICATE_ACCESS_DENIED, req, res, next, { allowRolesRegex, roles, userinfo: user.userinfo })
+    }
+
+    /* istanbul ignore next */
+    public verifyLogin = (req: SessionExpiryRequest, user: any, next: NextFunction, res: Response): void => {
+        const roles = user.userinfo.roles
+        const allowRolesRegex = this.options.allowRolesRegex
+        const accessDenied = allowRolesRegex && !arrayPatternMatch(roles, allowRolesRegex)
+        const pendingSignIn = req.session?.pendingSignIn
+        if (pendingSignIn && accessDenied) {
+            this.reportAccessDenied(req, res, next, user, roles)
+            res.redirect(AUTH.ROUTE.ACCESS_DENIED)
+            return
+        }
+
+        const onLogin = (error?: unknown) => {
+            if (error) {
+                this.logger.error('verifyLogin error', error)
+                return next(error)
+            }
+            if (accessDenied) {
+                this.reportAccessDenied(req, res, next, user, roles)
                 return this.accessDenied(req, res, next)
             }
             if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
@@ -561,7 +666,13 @@ export abstract class Strategy extends events.EventEmitter {
                 req.isRefresh = false
                 this.emit(AUTH.EVENT.AUTHENTICATE_SUCCESS, req, res, next)
             }
-        })
+        }
+
+        if (pendingSignIn || req.getAuthenticatedSessionExpiry) {
+            void this.establishSignIn(req, user).then(() => onLogin()).catch(onLogin)
+            return
+        }
+        req.logIn(user, onLogin)
     }
 
     /* istanbul ignore next */
@@ -576,7 +687,7 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public initializeKeepAlive = (): void => {
-        this.router.use(this.keepAliveHandler)
+        this.router.use(this.keepAliveHandler, enforceAuthenticatedSessionExpiry)
     }
 
     /* istanbul ignore next */
@@ -607,10 +718,25 @@ export abstract class Strategy extends events.EventEmitter {
                 secure: true,
             }
             /* istanbul ignore next */
-            this.router.use(csrfProtection, (req, res, next) => {
-                res.cookie('XSRF-TOKEN', req.csrfToken(), cookieOptions)
-                next()
-            })
+            this.router.use(
+                async (req: SessionExpiryRequest, _res, next) => {
+                    if (req.session?.[anonymousAfterExpiry] && !req.session.csrfSecret) {
+                        await req.sessionStore.prepareAnonymousCsrf?.(req.sessionID, req.session)
+                    }
+                    next()
+                },
+                csrfProtection,
+                (error: { code?: string }, req: SessionExpiryRequest, res: Response, next: NextFunction) => {
+                    if (error.code === 'EBADCSRFTOKEN' && req.hadExpiredAuthenticatedSession && req.isUnauthenticated()) {
+                        return this.authenticate(req, res, next)
+                    }
+                    next(error)
+                },
+                (req, res, next) => {
+                    res.cookie('XSRF-TOKEN', req.csrfToken(), cookieOptions)
+                    next()
+                },
+            )
         }
     }
 
@@ -628,7 +754,7 @@ export abstract class Strategy extends events.EventEmitter {
             req.headers['xsrf-token'] ||
             req.headers['x-csrf-token'] ||
             req.headers['x-xsrf-token'] ||
-            req.cookies['XSRF-TOKEN']
+            req.cookies?.['XSRF-TOKEN']
         )
     }
 
@@ -639,7 +765,16 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public serializeUser = (): void => {
-        passport.serializeUser((user, done) => {
+        passport.serializeUser((req: SessionExpiryRequest, user, done) => {
+            try {
+                // Direct req.logIn callers can also use the library serializer.
+                const deadline = req?.session?.authenticatedSessionExpiresAt ?? calculateSignInDeadline(req)
+                if (deadline !== undefined) {
+                    req.session.authenticatedSessionExpiresAt = deadline
+                }
+            } catch (error) {
+                return done(error)
+            }
             this.logger.log(`${this.strategyName} serializeUser`)
             this.emitIfListenersExist(AUTH.EVENT.SERIALIZE_USER, user, done)
         })
