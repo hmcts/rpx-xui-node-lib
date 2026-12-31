@@ -54,7 +54,13 @@ export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _re
     const hasDeadline = typeof expiresAt === 'number' && Number.isFinite(expiresAt)
     const deadline = hasDeadline ? expiresAt : now
     const withinLogoutWindow = now < deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS
-    if (!isAuthenticatedSessionExpired(req) && !(session.expiredSessionLogoutTokens && !withinLogoutWindow)) {
+    const authenticatedSessionExpired = isAuthenticatedSessionExpired(req)
+    if (!authenticatedSessionExpired && session.expiredSessionLogoutTokens && !withinLogoutWindow) {
+        req.user = undefined
+        delete session.authenticatedSessionExpiresAt
+        delete session.expiredSessionLogoutTokens
+    }
+    if (!authenticatedSessionExpired) {
         return next()
     }
 

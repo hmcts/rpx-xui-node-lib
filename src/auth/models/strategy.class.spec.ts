@@ -176,6 +176,7 @@ describe('authenticated session expiry', () => {
     const deadline = Date.parse('2026-07-15T23:00:00Z')
     const getExpiry = jest.fn((signedInAt: number) => signedInAt < deadline ? deadline : deadline + 86_400_000)
     const authorizationKey = 'test-authorization'
+    const serviceCredentialPath = '/protected-with-service-credentials'
     const user = {
         userinfo: { uid: 'test-user', roles: ['caseworker'] },
         tokenset: { accessToken: 'test-access-token', refreshToken: 'test-refresh-token', idToken: 'test-id-token' },
@@ -249,6 +250,12 @@ describe('authenticated session expiry', () => {
             logoutURL: 'https://idam.test',
             ssoLogoutURL: 'https://idam.test/o/endSession',
             responseTypes: ['code'],
+            routeCredential: {
+                routes: [serviceCredentialPath],
+                userName: 'test-service',
+                password: 'test-only',
+                scope: 'openid profile',
+            },
             scope: 'openid profile',
             sessionKey: authorizationKey,
             tokenEndpointAuthMethod: 'client_secret_post',
@@ -271,7 +278,7 @@ describe('authenticated session expiry', () => {
             stored.passport = { user }
             res.sendStatus(204)
         })
-        app.post('/protected', strategy.authenticate, (req, res) => {
+        app.post(['/protected', serviceCredentialPath], strategy.authenticate, (req, res) => {
             const stored = req.session as MySessionData
             stored.testState = 'updated'
             res.json({ expiresAt: stored.authenticatedSessionExpiresAt })
@@ -353,6 +360,22 @@ describe('authenticated session expiry', () => {
 
         const response = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
 
+        expect(response.status).toBe(401)
+        expect(await response.json()).toEqual({ message: 'Unauthorized' })
+    })
+
+    it('returns 401 when the service credential lookup finishes at the deadline', async () => {
+        const headers = await csrfHeaders(await signIn())
+        const tokenRequest = jest.spyOn(http, 'post').mockImplementation(async () => {
+            await Promise.resolve()
+            now.mockReturnValue(deadline)
+            return { data: { access_token: 'service-access-token' } }
+        })
+        now.mockReturnValue(deadline - 1)
+
+        const response = await fetch(`${baseUrl}${serviceCredentialPath}`, { headers, method: 'POST' })
+
+        expect(tokenRequest).toHaveBeenCalledTimes(1)
         expect(response.status).toBe(401)
         expect(await response.json()).toEqual({ message: 'Unauthorized' })
     })

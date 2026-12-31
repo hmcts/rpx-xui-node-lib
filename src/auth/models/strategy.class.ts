@@ -10,7 +10,7 @@ import { generators } from 'openid-client'
 import csrf from '@dr.pogodin/csurf'
 import { MySessionData } from './sessionData.interface'
 import { jwtDecode } from 'jwt-decode'
-import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens } from '../../session/models/sessionStore.class'
+import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens, isAuthenticatedSessionExpired } from '../../session/models/sessionStore.class'
 import { pendingSignInChanged, type SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
 import { SESSION } from '../../session/session.constants'
 
@@ -499,11 +499,11 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public authenticate = (
-        req: Request,
+        req: SessionExpiryRequest,
         _res: Response,
         next: NextFunction,
     ): void | Response<any, Record<string, any>> => {
-        if (req.isUnauthenticated() || !req?.session?.passport?.user?.userinfo) {
+        if (req.isUnauthenticated() || !req?.session?.passport?.user?.userinfo || isAuthenticatedSessionExpired(req)) {
             this.logger.log('unauthenticated')
             return _res.status(401).send({ message: 'Unauthorized' })
         }
