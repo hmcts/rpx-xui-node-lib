@@ -1,8 +1,15 @@
 import type { Request } from 'express'
 
+export interface SessionLogoutTokens {
+    accessToken?: string
+    refreshToken?: string
+    idToken?: string
+}
+
 declare module 'express-session' {
     interface SessionData {
         authenticatedSessionExpiresAt?: number
+        expiredSessionLogoutTokens?: SessionLogoutTokens
     }
 }
 
@@ -21,7 +28,7 @@ export interface SessionMetadata {
 }
 
 export interface SessionExpiryRequest extends Request {
-    getAuthenticatedSessionExpiry?: SessionMetadata['getAuthenticatedSessionExpiry']
+    getAuthenticatedSessionExpiry?: NonNullable<SessionMetadata['getAuthenticatedSessionExpiry']>
 }
 
 export interface FileSessionMetadata extends SessionMetadata {

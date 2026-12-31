@@ -216,7 +216,7 @@ describe('getStore()', () => {
         expect(store.ttl).toEqual(86400)
     })
 
-    it('caps Redis writes and touches at the deadline without expiring the session early', async () => {
+    it('caps Redis writes and touches at the session and logout deadlines', async () => {
         const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
         const expiresAt = 4001
         const redisClient = createMock<RedisClientType>({
@@ -252,6 +252,27 @@ describe('getStore()', () => {
         expect(redisClient.expire).toHaveBeenLastCalledWith('test:active', 0)
         expect(redisClient.del).toHaveBeenCalledWith(['test:active'])
         expect(redisClient.set).toHaveBeenCalledTimes(2)
+
+        const logoutRetentionSeconds = SESSION.EXPIRED_LOGOUT_RETENTION_MS / 1000
+        const activeWithTokens = { ...sessionData, passport: { user: { tokenset: { idToken: 'test-id-token' } } } }
+        now.mockReturnValue(expiresAt - 1)
+        await store.set('with-logout', activeWithTokens)
+        expect(redisClient.set).toHaveBeenLastCalledWith('test:with-logout', expect.any(String), {
+            expiration: { type: 'EX', value: logoutRetentionSeconds + 1 },
+        })
+
+        const expiredWithTokens = { ...sessionData, expiredSessionLogoutTokens: { idToken: 'test-id-token' } }
+        now.mockReturnValue(expiresAt)
+        await store.set('with-logout', expiredWithTokens)
+        expect(redisClient.set).toHaveBeenLastCalledWith('test:with-logout', expect.any(String), {
+            expiration: { type: 'EX', value: logoutRetentionSeconds },
+        })
+
+        now.mockReturnValue(expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
+        await store.touch('with-logout', expiredWithTokens)
+        await store.set('with-logout', expiredWithTokens)
+        expect(redisClient.expire).toHaveBeenLastCalledWith('test:with-logout', 0)
+        expect(redisClient.del).toHaveBeenLastCalledWith(['test:with-logout'])
     })
 
     it('should log and emit redis client errors when connect rejects.', async () => {

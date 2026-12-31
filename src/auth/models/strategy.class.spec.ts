@@ -1,4 +1,4 @@
-import express, { Router } from 'express'
+import express, { ErrorRequestHandler, Router } from 'express'
 import session from 'express-session'
 import { Passport } from 'passport'
 import { Server } from 'http'
@@ -6,6 +6,7 @@ import { AddressInfo } from 'net'
 import { AUTH } from '../auth.constants'
 import { http, XuiLogger } from '../../common'
 import { SessionStore } from '../../session/models/sessionStore.class'
+import { SESSION } from '../../session/session.constants'
 import type { MySessionData } from './sessionData.interface'
 import { Strategy } from './strategy.class'
 
@@ -173,9 +174,10 @@ describe('authenticated session expiry', () => {
     const duringKeepAlive = jest.fn()
     const signInTime = Date.parse('2026-07-15T12:00:00Z')
     const deadline = Date.parse('2026-07-15T23:00:00Z')
+    const getExpiry = jest.fn((signedInAt: number) => signedInAt < deadline ? deadline : deadline + 86_400_000)
     const user = {
         userinfo: { uid: 'test-user', roles: ['caseworker'] },
-        tokenset: { accessToken: 'test-access-token', refreshToken: 'test-refresh-token' },
+        tokenset: { accessToken: 'test-access-token', refreshToken: 'test-refresh-token', idToken: 'test-id-token' },
     }
 
     class TestSessionStore extends SessionStore {
@@ -203,6 +205,21 @@ describe('authenticated session expiry', () => {
             }
             next()
         }
+        strategy.loginHandler = async (req, res) => {
+            const pending = req.session as MySessionData
+            pending.testAuthorizationState = 'pending-state'
+            expect(pending.authenticatedSessionExpiresAt).toBeUndefined()
+            expect(req.isAuthenticated()).toBe(false)
+            res.redirect('https://idam.test/authorize?state=pending-state')
+        }
+        strategy.callbackHandler = async (req, res, next) => {
+            const pending = req.session as MySessionData
+            if (pending.testAuthorizationState !== req.query.state) {
+                res.sendStatus(400)
+                return
+            }
+            strategy.verifyLogin(req, user, next, res)
+        }
         const store = new TestSessionStore()
         app.use(store.configure({
             cookie: { httpOnly: true, secure: false },
@@ -210,7 +227,7 @@ describe('authenticated session expiry', () => {
             resave: false,
             saveUninitialized: false,
             secret: 'test-only',
-            getAuthenticatedSessionExpiry: (signedInAt) => signedInAt < deadline ? deadline : deadline + 86_400_000,
+            getAuthenticatedSessionExpiry: getExpiry,
         }))
         strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, (_req, res) => res.sendStatus(204))
         app.use(strategy.configure({
@@ -221,6 +238,7 @@ describe('authenticated session expiry', () => {
             discoveryEndpoint: 'https://idam.test/.well-known/openid-configuration',
             issuerURL: 'https://idam.test',
             logoutURL: 'https://idam.test',
+            ssoLogoutURL: 'https://idam.test/o/endSession',
             responseTypes: ['code'],
             scope: 'openid profile',
             tokenEndpointAuthMethod: 'client_secret_post',
@@ -239,6 +257,10 @@ describe('authenticated session expiry', () => {
             stored.testState = 'updated'
             res.json({ expiresAt: stored.authenticatedSessionExpiresAt })
         })
+        const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+            res.status(500).json({ message: error.message })
+        }
+        app.use(errorHandler)
 
         await new Promise<void>((resolve, reject) => {
             server = app.listen(0, '127.0.0.1', (error) => error ? reject(error) : resolve())
@@ -301,10 +323,72 @@ describe('authenticated session expiry', () => {
         now.mockReturnValue(signInTime + 50 * 60 * 1000)
         const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
         expect(logout.status).toBe(302)
-        expect(logout.headers.get('location')).toBe(AUTH.ROUTE.LOGIN)
+        expect(new URL(logout.headers.get('location')!).pathname).toBe('/o/endSession')
         expect(revoke).toHaveBeenCalledTimes(2)
         const keepAlive = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
         expect(await keepAlive.json()).toBe(false)
+    })
+
+    it('preserves IdAM sign-out after expiry when revoking an old token fails', async () => {
+        const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
+        revoke.mockClear()
+        revoke.mockRejectedValueOnce(new Error('Already revoked'))
+        const headers = await signIn()
+        now.mockReturnValue(deadline)
+        const expired = await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
+        expect(await expired.json()).toBe(false)
+        expect(expired.headers.has('set-cookie')).toBe(false)
+
+        const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
+        expect(logout.status).toBe(302)
+        const idamRedirect = new URL(logout.headers.get('location')!)
+        expect(idamRedirect.pathname).toBe('/o/endSession')
+        expect(idamRedirect.searchParams.get('id_token_hint')).toBe('test-id-token')
+        expect(revoke).toHaveBeenCalledTimes(2)
+        expect(revoke.mock.calls.map(([url]) => url)).toEqual([
+            'https://idam.test/session/test-access-token',
+            'https://idam.test/session/test-refresh-token',
+        ])
+    })
+
+    it('stops using the expired session credentials when the logout retention ends', async () => {
+        const revoke = jest.spyOn(http, 'delete').mockResolvedValue({})
+        revoke.mockClear()
+        const headers = await signIn()
+        now.mockReturnValue(deadline)
+        await fetch(`${baseUrl}${AUTH.ROUTE.KEEPALIVE_ROUTE}`, { headers })
+
+        now.mockReturnValue(deadline + SESSION.EXPIRED_LOGOUT_RETENTION_MS)
+        const logout = await fetch(`${baseUrl}${AUTH.ROUTE.LOGOUT}`, { headers, redirect: 'manual' })
+        expect(logout.headers.get('location')).toBe(AUTH.ROUTE.DEFAULT_REDIRECT)
+        expect(revoke).not.toHaveBeenCalled()
+    })
+
+    it('completes a new sign-in started before midnight using a separate pending session', async () => {
+        const oldSession = await signIn()
+        now.mockReturnValue(deadline - 1)
+        const login = await fetch(`${baseUrl}${AUTH.ROUTE.LOGIN}`, { headers: oldSession, redirect: 'manual' })
+        expect(login.status).toBe(302)
+        const pendingCookie = login.headers.get('set-cookie')!.split(';')[0]
+        expect({ cookie: pendingCookie }).not.toEqual(oldSession)
+
+        now.mockReturnValue(deadline)
+        const callbackUrl = `${baseUrl}${AUTH.ROUTE.OAUTH_CALLBACK}?state=pending-state`
+        const callback = await fetch(callbackUrl, { headers: { cookie: pendingCookie } })
+        expect(callback.status).toBe(204)
+        const headers = { cookie: callback.headers.get('set-cookie')!.split(';')[0] }
+        const authenticated = await fetch(`${baseUrl}/protected`, { headers, method: 'POST' })
+        expect(await authenticated.json()).toEqual({ expiresAt: deadline + 86_400_000 })
+    })
+
+    it('forwards errors thrown by the expiry policy during sign-in', async () => {
+        getExpiry.mockImplementationOnce(() => { throw new Error('Test expiry policy failed') })
+        const login = await fetch(`${baseUrl}/test-login`)
+        expect(login.status).toBe(500)
+        expect(await login.json()).toEqual({ message: 'Test expiry policy failed' })
+        const cookie = login.headers.get('set-cookie')?.split(';')[0]
+        const status = await fetch(`${baseUrl}${AUTH.ROUTE.DEFAULT_AUTH_ROUTE}`, { headers: cookie ? { cookie } : undefined })
+        expect(await status.json()).toBe(false)
     })
 
     it('ends a session when a keep-alive request crosses the deadline during authentication', async () => {

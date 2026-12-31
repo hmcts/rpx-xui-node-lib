@@ -12,6 +12,7 @@ import { http, XuiLogger } from '../../../common'
 import { AuthOptions } from '../../models'
 import { MySessionData } from '../../models/sessionData.interface'
 import { createMockPassportRequest } from '../../../common/models/test/passportRequest.mock'
+import type { SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
 
 const mockRequestRequired = {
     authorizationURL: '',
@@ -785,6 +786,87 @@ xtest('keepAliveHandler session and isAuthenticated uses introspection for refre
     spyListenerCount.mockRestore()
 
     oidc.removeAllListeners()
+})
+
+describe('OIDC keep-alive at the session deadline', () => {
+    const deadline = 10_000
+    let strategy: OpenID
+    let request: SessionExpiryRequest
+    let now: jest.SpyInstance<number>
+    let introspect: jest.Mock
+    let refresh: jest.Mock
+    let success: jest.Mock
+    let next: jest.Mock
+
+    beforeEach(() => {
+        now = jest.spyOn(Date, 'now').mockReturnValue(deadline - 1)
+        strategy = new OpenID(Router(), { log: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() })
+        jest.spyOn(strategy, 'isTokenExpired').mockReturnValue(false)
+        introspect = jest.fn().mockResolvedValue({ active: false })
+        refresh = jest.fn().mockResolvedValue(new TokenSet({ access_token: 'renewed-access', refresh_token: 'renewed-refresh' }))
+        const client = {
+            issuer: { metadata: { introspection_endpoint: 'https://idam.test/introspect' } },
+            introspect,
+            refresh,
+        } as unknown as Client
+        jest.spyOn(strategy, 'getClient').mockReturnValue(client)
+        const user = { tokenset: { accessToken: 'original-access', refreshToken: 'original-refresh', idToken: 'original-id' } }
+        request = {
+            getAuthenticatedSessionExpiry: () => deadline,
+            isAuthenticated: () => true,
+            session: { authenticatedSessionExpiresAt: deadline, passport: { user } },
+            user,
+        } as unknown as SessionExpiryRequest
+        success = jest.fn()
+        next = jest.fn()
+        strategy.on(AUTH.EVENT.AUTHENTICATE_SUCCESS, success)
+    })
+
+    it('skips refresh when introspection completes after the deadline', async () => {
+        introspect.mockImplementationOnce(async () => {
+            now.mockReturnValue(deadline)
+            return { active: false }
+        })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(refresh).not.toHaveBeenCalled()
+        expect(success).not.toHaveBeenCalled()
+        expect(request.user).toBeUndefined()
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps rotated tokens for sign-out and withholds refresh success after the deadline', async () => {
+        refresh.mockImplementationOnce(async () => {
+            now.mockReturnValue(deadline)
+            return new TokenSet({ access_token: 'renewed-access', refresh_token: 'renewed-refresh' })
+        })
+
+        await strategy.keepAliveHandler(request, {} as Response, next)
+
+        expect(success).not.toHaveBeenCalled()
+        expect((request.session as MySessionData).passport).toBeUndefined()
+        expect(request.user).toBeUndefined()
+        expect(request.session.expiredSessionLogoutTokens).toEqual({
+            accessToken: 'renewed-access',
+            refreshToken: 'renewed-refresh',
+            idToken: 'original-id',
+        })
+        expect(next).toHaveBeenCalledTimes(1)
+    })
+
+    it('publishes the refreshed credentials before the deadline', async () => {
+        const response = {} as Response
+        await strategy.keepAliveHandler(request, response, next)
+
+        expect(success).toHaveBeenCalledWith(request, response, next)
+        expect(request.isRefresh).toBe(true)
+        expect((request.session as MySessionData).passport.user.tokenset).toMatchObject({
+            accessToken: 'renewed-access',
+            refreshToken: 'renewed-refresh',
+            idToken: 'original-id',
+        })
+    })
 })
 
 xtest('getUrlFromOptions', () => {

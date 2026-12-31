@@ -5,4 +5,5 @@ export const SESSION = {
     },
     REDIS_STORE_NAME: 'redisStore',
     FILE_STORE_NAME: 'fileStore',
+    EXPIRED_LOGOUT_RETENTION_MS: 15 * 60 * 1000,
 }

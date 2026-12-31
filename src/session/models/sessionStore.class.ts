@@ -1,25 +1,59 @@
 import { NextFunction, RequestHandler, Response, Router } from 'express'
 import * as events from 'events'
-import { SessionExpiryRequest, SessionMetadata } from './sessionMetadata.interface'
+import type { SessionExpiryRequest, SessionLogoutTokens, SessionMetadata } from './sessionMetadata.interface'
 import session from 'express-session'
 import { SESSION } from '../session.constants'
 import { getLogger, XuiLogger } from '../../common'
 import type { MySessionData } from '../../auth/models/sessionData.interface'
 
-export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _res: Response, next: NextFunction): void {
+export function getSessionLogoutTokens(session?: session.SessionData): SessionLogoutTokens | undefined {
+    const tokens = session?.expiredSessionLogoutTokens ?? (session as MySessionData | undefined)?.passport?.user?.tokenset
+    const { accessToken, refreshToken, idToken } = tokens ?? {}
+    return accessToken || refreshToken || idToken ? { accessToken, refreshToken, idToken } : undefined
+}
+
+export function isAuthenticatedSessionExpired(req: SessionExpiryRequest): boolean {
     const session = req.session as MySessionData
     if (!req.getAuthenticatedSessionExpiry || !session?.passport?.user) {
+        return false
+    }
+
+    const expiresAt = session.authenticatedSessionExpiresAt
+    return typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || Date.now() >= expiresAt
+}
+
+export function enforceAuthenticatedSessionExpiry(req: SessionExpiryRequest, _res: Response, next: NextFunction): void {
+    const session = req.session as MySessionData
+    if (!req.getAuthenticatedSessionExpiry || !session) {
         return next()
     }
 
     const expiresAt = session.authenticatedSessionExpiresAt
-    if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
-        return next()
+    const canRetainLogoutTokens = typeof expiresAt === 'number' && Number.isFinite(expiresAt)
+        && Date.now() < expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS
+
+    if (isAuthenticatedSessionExpired(req)) {
+        req.user = undefined
+        const logoutTokens = getSessionLogoutTokens(session)
+        if (!canRetainLogoutTokens || !logoutTokens) {
+            session.regenerate(next)
+            return
+        }
+
+        // Keep only the information needed by IdAM logout under the existing session ID.
+        for (const key of Object.keys(session)) {
+            if (key !== 'cookie') {
+                delete session[key]
+            }
+        }
+        session.authenticatedSessionExpiresAt = expiresAt
+        session.expiredSessionLogoutTokens = logoutTokens
+    } else if (session.expiredSessionLogoutTokens && !canRetainLogoutTokens) {
+        session.regenerate(next)
+        return
     }
 
-    // An authenticated session without a deadline predates the policy and needs a new sign-in.
-    req.user = undefined
-    session.regenerate(next)
+    next()
 }
 
 // TODO : This is hard to mock and test as it doesn't have

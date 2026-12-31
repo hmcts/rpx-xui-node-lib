@@ -2,7 +2,7 @@ import { SESSION } from '../session.constants'
 import { RedisSessionMetadata } from './sessionMetadata.interface'
 import { RedisStore } from 'connect-redis'
 import { createClient, RedisClientType } from 'redis'
-import { SessionStore } from './sessionStore.class'
+import { getSessionLogoutTokens, SessionStore } from './sessionStore.class'
 import { Router } from 'express'
 import type { SessionData } from 'express-session'
 import { getLogger, XuiLogger } from '../../common'
@@ -19,8 +19,9 @@ function capSessionTtl(session: SessionData, configuredTtl: number): number {
         return slidingTtl
     }
 
-    // Redis uses whole seconds. The request middleware checks the exact deadline.
-    return Math.min(slidingTtl, Math.ceil((expiresAt - now) / 1000))
+    // The middleware enforces the session deadline. Redis retains the logout data briefly afterward.
+    const retainUntil = getSessionLogoutTokens(session) ? expiresAt + SESSION.EXPIRED_LOGOUT_RETENTION_MS : expiresAt
+    return Math.min(slidingTtl, Math.ceil((retainUntil - now) / 1000))
 }
 
 export class RedisSessionStore extends SessionStore {

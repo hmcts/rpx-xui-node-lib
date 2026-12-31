@@ -10,7 +10,7 @@ import { generators } from 'openid-client'
 import csrf from '@dr.pogodin/csurf'
 import { MySessionData } from './sessionData.interface'
 import { jwtDecode } from 'jwt-decode'
-import { enforceAuthenticatedSessionExpiry } from '../../session/models/sessionStore.class'
+import { enforceAuthenticatedSessionExpiry, getSessionLogoutTokens } from '../../session/models/sessionStore.class'
 import type { SessionExpiryRequest } from '../../session/models/sessionMetadata.interface'
 
 export abstract class Strategy extends events.EventEmitter {
@@ -222,24 +222,31 @@ export abstract class Strategy extends events.EventEmitter {
 
     /* istanbul ignore next */
     public logout = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-        const reqSession = req.session as MySessionData
-
         try {
             this.logger.log('logout start')
-            const { accessToken, refreshToken, idToken } = reqSession?.passport.user.tokenset || null
+            const tokens = getSessionLogoutTokens(req.session)
+            if (!tokens) {
+                res.status(401).redirect(AUTH.ROUTE.DEFAULT_REDIRECT)
+                return
+            }
+            const { accessToken, refreshToken, idToken } = tokens
 
             const auth = this.getAuthorization(this.options.clientID, this.options.clientSecret)
 
-            await http.delete(this.urlFromToken(this.options.logoutURL, accessToken), {
-                headers: {
-                    Authorization: auth,
-                },
-            })
-            await http.delete(this.urlFromToken(this.options.logoutURL, refreshToken), {
-                headers: {
-                    Authorization: auth,
-                },
-            })
+            for (const token of [accessToken, refreshToken]) {
+                if (token) {
+                    try {
+                        await http.delete(this.urlFromToken(this.options.logoutURL, token), {
+                            headers: { Authorization: auth },
+                        })
+                    } catch (error) {
+                        if (!req.session.expiredSessionLogoutTokens) {
+                            throw error
+                        }
+                        this.logger.warn('Could not revoke an IdAM token for an expired session')
+                    }
+                }
+            }
 
             //passport provides this method on request object
             req.logout({ keepSessionInfo: false }, async (err) => {
@@ -327,6 +334,16 @@ export abstract class Strategy extends events.EventEmitter {
         next()
     }
 
+    private startSignIn: RequestHandler = (req: SessionExpiryRequest, _res, next) => {
+        const session = req.session as MySessionData
+        if (!req.getAuthenticatedSessionExpiry || !(session?.passport?.user || session?.expiredSessionLogoutTokens)) {
+            return next()
+        }
+
+        req.user = undefined
+        session.regenerate(next)
+    }
+
     /* istanbul ignore next */
     public configure = (options: AuthOptions): RequestHandler => {
         const configuredOptions = { ...this.options, ...options }
@@ -348,7 +365,7 @@ export abstract class Strategy extends events.EventEmitter {
         if (options.useRoutes) {
             this.router.get(AUTH.ROUTE.DEFAULT_AUTH_ROUTE, this.authRouteHandler)
             this.router.get(AUTH.ROUTE.KEEPALIVE_ROUTE, this.authRouteHandler)
-            this.router.get(AUTH.ROUTE.LOGIN, this.setCallbackURL, this.loginHandler)
+            this.router.get(AUTH.ROUTE.LOGIN, this.startSignIn, this.setCallbackURL, this.loginHandler)
             this.router.get(AUTH.ROUTE.OAUTH_CALLBACK, this.callbackHandler)
             this.router.get(AUTH.ROUTE.LOGOUT, this.logout)
         }
@@ -646,7 +663,12 @@ export abstract class Strategy extends events.EventEmitter {
             if (getExpiry) {
                 // Passport has regenerated the session and will save it after serialization.
                 const signedInAt = Date.now()
-                const expiresAt = getExpiry(signedInAt)
+                let expiresAt: number
+                try {
+                    expiresAt = getExpiry(signedInAt)
+                } catch (error) {
+                    return done(error instanceof Error ? error : new Error('Could not calculate authenticated session expiry'))
+                }
                 if (!Number.isFinite(expiresAt) || expiresAt <= signedInAt) {
                     return done(new Error('Invalid authenticated session expiry'))
                 }

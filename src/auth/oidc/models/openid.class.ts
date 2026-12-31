@@ -20,6 +20,8 @@ import { AuthOptions } from '../../models'
 import { VERIFY_ERROR_MESSAGE_NO_ACCESS_ROLES } from '../../messaging.constants'
 import { getLogger, XuiLogger } from '../../../common'
 import { MySessionData } from '../../models/sessionData.interface'
+import type { SessionExpiryRequest } from '../../../session/models/sessionMetadata.interface'
+import { enforceAuthenticatedSessionExpiry, isAuthenticatedSessionExpired } from '../../../session/models/sessionStore.class'
 
 export class OpenID extends AuthStrategy {
     protected issuer: Issuer<Client> | undefined
@@ -84,10 +86,13 @@ export class OpenID extends AuthStrategy {
     // TODO: this.client should be passed in
     // This function is hard to mock, come back to once we've mocked out easier prod code.
     /* istanbul ignore next */
-    public keepAliveHandler = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    public keepAliveHandler = async (req: SessionExpiryRequest, res: Response, next: NextFunction): Promise<void> => {
         const reqsession = req.session as MySessionData
 
         if (!reqsession?.passport?.user) {
+            return next()
+        }
+        if (req.getAuthenticatedSessionExpiry && (req.path === AUTH.ROUTE.LOGIN || req.path === AUTH.ROUTE.LOGOUT)) {
             return next()
         }
 
@@ -104,6 +109,9 @@ export class OpenID extends AuthStrategy {
                     if (canIntrospect) {
                         const now = Math.floor(Date.now() / 1000)
                         const introspection = await client?.introspect(currentAccessToken)
+                        if (isAuthenticatedSessionExpired(req)) {
+                            return enforceAuthenticatedSessionExpiry(req, res, next)
+                        }
                         tokenExpiredOrInvalid = !introspection?.active || !introspection?.exp || introspection.exp <= now
                     }
 
@@ -114,7 +122,18 @@ export class OpenID extends AuthStrategy {
                             reqsession.passport.user.tokenset.refreshToken,
                         )
 
-                        reqsession.passport.user.tokenset = this.convertTokenSet(tokenSet)
+                        const refreshedTokens = this.convertTokenSet(tokenSet)
+                        const tokens = {
+                            ...refreshedTokens,
+                            refreshToken: refreshedTokens.refreshToken ?? userDetails.tokenset.refreshToken,
+                            idToken: refreshedTokens.idToken ?? userDetails.tokenset.idToken,
+                        }
+                        if (isAuthenticatedSessionExpired(req)) {
+                            reqsession.expiredSessionLogoutTokens = tokens
+                            return enforceAuthenticatedSessionExpiry(req, res, next)
+                        }
+
+                        reqsession.passport.user.tokenset = tokens
 
                         if (!this.listenerCount(AUTH.EVENT.AUTHENTICATE_SUCCESS)) {
                             this.logger.log(`refresh: no listener count: ${AUTH.EVENT.AUTHENTICATE_SUCCESS}`)
@@ -126,8 +145,11 @@ export class OpenID extends AuthStrategy {
                         }
                     }
                 } catch (e) {
+                    if (isAuthenticatedSessionExpired(req)) {
+                        return enforceAuthenticatedSessionExpiry(req, res, next)
+                    }
                     this.logger.error('refresh error => ', e)
-                    next(e)
+                    return next(e)
                 }
             }
         }
